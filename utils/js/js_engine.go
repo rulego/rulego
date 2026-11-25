@@ -38,12 +38,14 @@
 package js
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -55,6 +57,40 @@ const (
 	GlobalKey = "global"
 	CtxKey    = "$ctx"
 )
+
+// udfProgramCache 编译产物缓存，键 = sha256(编译名 + "\x00" + 源码)。
+// 每个 JS 节点实例都会把全部 UDF 和主脚本重编译一遍，规则链多实例部署时构建成本
+// 随实例数成倍增长；编译产物不可变，跨实例共享是安全的。
+var udfProgramCache sync.Map
+
+// udfProgramCacheSize 当前缓存条目数
+var udfProgramCacheSize atomic.Int64
+
+// udfProgramCacheMax 缓存条目上限。UDF 热更会不断产生新键，超限整体清空。
+const udfProgramCacheMax = 1024
+
+// compileProgramCached 按编译名+源码取共享编译产物，未命中才编译。
+func compileProgramCached(name, src string) (*goja.Program, error) {
+	sum := sha256.Sum256([]byte(name + "\x00" + src))
+	key := string(sum[:])
+	if v, ok := udfProgramCache.Load(key); ok {
+		return v.(*goja.Program), nil
+	}
+	p, err := goja.Compile(name, src, true)
+	if err != nil {
+		return nil, err
+	}
+	if udfProgramCacheSize.Load() >= udfProgramCacheMax {
+		udfProgramCache.Range(func(k, _ any) bool {
+			udfProgramCache.Delete(k)
+			return true
+		})
+		udfProgramCacheSize.Store(0)
+	}
+	udfProgramCache.Store(key, p)
+	udfProgramCacheSize.Add(1)
+	return p, nil
+}
 
 // GojaJsEngine goja js engine
 type GojaJsEngine struct {
@@ -71,7 +107,7 @@ type gojaVmSlot struct {
 
 // NewGojaJsEngine Create a new instance of the JavaScript engine
 func NewGojaJsEngine(config types.Config, jsScript string, fromVars map[string]interface{}) (*GojaJsEngine, error) {
-	program, err := goja.Compile("", jsScript, true)
+	program, err := compileProgramCached("", jsScript)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +132,7 @@ func (g *GojaJsEngine) PreCompileJs(config types.Config) error {
 	var jsUdfProgramCache = make(map[string]*goja.Program)
 	for k, v := range config.Udf {
 		if jsFuncStr, ok := v.(string); ok {
-			if p, err := goja.Compile(k, jsFuncStr, true); err != nil {
+			if p, err := compileProgramCached(k, jsFuncStr); err != nil {
 				return err
 			} else {
 				jsUdfProgramCache[k] = p
@@ -104,7 +140,7 @@ func (g *GojaJsEngine) PreCompileJs(config types.Config) error {
 		} else if script, scriptOk := v.(types.Script); scriptOk {
 			if script.Type == types.Js || script.Type == "" {
 				if c, ok := script.Content.(string); ok {
-					if p, err := goja.Compile(k, c, true); err != nil {
+					if p, err := compileProgramCached(k, c); err != nil {
 						return err
 					} else {
 						jsUdfProgramCache[k] = p

@@ -438,3 +438,31 @@ func TestShiftErrorLine(t *testing.T) {
 	assert.NotNil(t, udfErr)
 	assert.Equal(t, udfErr, ShiftErrorLine(udfErr, -1))
 }
+
+// TestCompileProgramCached 同名同源的编译产物跨实例共享；源码不同各自编译
+func TestCompileProgramCached(t *testing.T) {
+	src := "function inc(n) { return n + 1; }"
+	p1, err := compileProgramCached("udf1", src)
+	assert.Nil(t, err)
+	p2, err := compileProgramCached("udf1", src)
+	assert.Nil(t, err)
+	assert.True(t, p1 == p2, "same name+src should reuse the cached program")
+
+	// 同名不同源：新编译产物
+	p3, err := compileProgramCached("udf1", src+" ")
+	assert.Nil(t, err)
+	assert.True(t, p1 != p3)
+
+	// 同源不同名：新编译产物
+	p4, err := compileProgramCached("udf2", src)
+	assert.Nil(t, err)
+	assert.True(t, p1 != p4)
+
+	// 共享产物可正常运行
+	config := types.NewConfig()
+	engine1, err := NewGojaJsEngine(config, "var x = 1;", nil)
+	assert.Nil(t, err)
+	engine2, err := NewGojaJsEngine(config, "var x = 1;", nil)
+	assert.Nil(t, err)
+	assert.True(t, engine1.jsScript == engine2.jsScript, "same main script should share the compiled program")
+}
