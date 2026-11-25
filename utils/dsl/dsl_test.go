@@ -622,3 +622,51 @@ func TestExtractNodeIdsFromValueTypes(t *testing.T) {
 	assert.True(t, strings.Contains(joined, "n2"))
 	assert.True(t, strings.Contains(joined, "n3"))
 }
+
+func TestCheckMissingVars(t *testing.T) {
+	def := types.RuleChain{
+		RuleChain: types.RuleChainBaseInfo{
+			Configuration: types.Configuration{types.Vars: map[string]interface{}{"limit": "5"}},
+		},
+		Metadata: types.RuleMetadata{
+			Endpoints: []*types.EndpointDsl{
+				{
+					Processors: []string{"${vars.epProcessor}"},
+					Routers: []*types.RouterDsl{
+						{
+							From: types.FromDsl{Path: "topic/${vars.topic}"},
+							To:   types.ToDsl{Path: "${vars.missingTo}"},
+						},
+					},
+				},
+			},
+			Nodes: []*types.RuleNode{
+				{Id: "n1", Configuration: types.Configuration{"expr": "msg.x > ${vars.limit}"}},
+				{Id: "n2", Configuration: types.Configuration{
+					"nested": map[string]interface{}{"cmd": "run ${ vars.absent }"},
+					// 带 - 的变量名与非 vars 前缀占位符：前者要识别，后者不算实例变量
+					"list": []interface{}{"${vars.limit}", "${vars.alsoMissing}", "${vars.my-topic}", "${msg.drop}"},
+				}},
+			},
+		},
+	}
+
+	missing := CheckMissingVars(def, map[string]string{"limit": "5"})
+	assert.Equal(t, 6, len(missing))
+	// 排序稳定；${msg.drop} 不是实例变量引用，不得出现
+	assert.Equal(t, "absent,alsoMissing,epProcessor,missingTo,my-topic,topic", func() string {
+		all := append([]string{}, missing...)
+		for i := 1; i < len(all); i++ {
+			if all[i] < all[i-1] {
+				t.Fatalf("missing not sorted: %v", all)
+			}
+		}
+		return strings.Join(all, ",")
+	}())
+
+	// 全部就绪时返回空
+	missing = CheckMissingVars(def, map[string]string{
+		"limit": "5", "epProcessor": "log", "topic": "t", "missingTo": "n1", "absent": "1", "alsoMissing": "2", "my-topic": "mt",
+	})
+	assert.Equal(t, 0, len(missing))
+}

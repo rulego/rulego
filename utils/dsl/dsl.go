@@ -18,6 +18,7 @@ package dsl
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/rulego/rulego/api/types"
@@ -218,6 +219,135 @@ func ParseVars(varPrefix string, def types.RuleChain, includeNodeId ...string) [
 		result = append(result, varName)
 	}
 	return result
+}
+
+// chainRoutePrefix 端点路由按链寻址的写法前缀：chain:<链id> 或 chain:<链id>:<节点id>
+const chainRoutePrefix = "chain:"
+
+// BindInstanceDef 把实例绑定改写进已解码的定义，返回合并后的变量表：
+//   - ruleChain.id 换成实例 id。端点按链 id 经池路由、定时器去重键取定义 id，多个实例
+//     共用定义 id 会互相串台；归一后定义 id 不再是查找键，实例只按实例 id 寻址。
+//   - 端点路由里指向原链 id 的目标跟着改写，否则定时/订阅触发按字面 id 查池查不到，
+//     消息被静默丢弃；指向其他链的路由不动。
+//   - 实例参数合并进 configuration.vars（同名覆盖、缺省沿用），节点配置与端点在初始化期
+//     直接取到实例值。
+//
+// 引擎绑定实例与外部展开实例 DSL 共用这一份，两边的产物才一致。
+func BindInstanceDef(def *types.RuleChain, instanceId string, vars map[string]string) map[string]string {
+	if instanceId != "" {
+		oldId := def.RuleChain.ID
+		def.RuleChain.ID = instanceId
+		retargetRoutes(def, oldId, instanceId)
+	}
+
+	varsMap := str.ToStringMapString(def.RuleChain.Configuration[types.Vars])
+	if varsMap == nil {
+		varsMap = make(map[string]string, len(vars))
+	}
+	for k, v := range vars {
+		varsMap[k] = v
+	}
+	if len(varsMap) > 0 {
+		if def.RuleChain.Configuration == nil {
+			def.RuleChain.Configuration = make(types.Configuration)
+		}
+		def.RuleChain.Configuration[types.Vars] = varsMap
+	}
+	return varsMap
+}
+
+// retargetRoutes 把端点路由目标里的 chain:<oldId> 改成 chain:<newId>。
+// oldId 可能是另一个链 id 的前缀（tpl 与 tpl@k），所以只在整段相等或后随 ":" 时才认
+func retargetRoutes(def *types.RuleChain, oldId, newId string) {
+	if oldId == "" || oldId == newId {
+		return
+	}
+	prefix := chainRoutePrefix + oldId
+	for _, ep := range def.Metadata.Endpoints {
+		if ep == nil {
+			continue
+		}
+		for _, r := range ep.Routers {
+			if r == nil || (r.To.Path != prefix && !strings.HasPrefix(r.To.Path, prefix+":")) {
+				continue
+			}
+			r.To.Path = chainRoutePrefix + newId + r.To.Path[len(prefix):]
+		}
+	}
+}
+
+// varsRefRegex 匹配 `${...}` 占位符，键字符集与 el.ExecuteTemplate 的 tplVarRegex
+// 相同（运行期能被替换的键这里才识别，否则带 - 等字符的变量名会漏检）；
+// 缺值的占位符会被原样留在替换结果里。
+var varsRefRegex = regexp.MustCompile(`\$\{ *([^}]+) *\}`)
+
+// CheckMissingVars 返回定义里引用了、但 vars 里没有的变量名（去重、升序）。
+// 只扫节点配置与端点：这两处的 `${vars.xxx}` 在初始化期替换，缺值会原样进入运行配置；
+// 脚本里的 `vars.xxx` 是运行期取值，不做静态判定。
+func CheckMissingVars(def types.RuleChain, vars map[string]string) []string {
+	referenced := make(map[string]bool)
+	collectVarRefs(def.RuleChain.Configuration, referenced)
+	for _, node := range def.Metadata.Nodes {
+		collectVarRefs(node.Configuration, referenced)
+	}
+	for _, ep := range def.Metadata.Endpoints {
+		if ep == nil {
+			continue
+		}
+		collectVarRefs(ep.Configuration, referenced)
+		collectVarRefs(ep.Processors, referenced)
+		for _, router := range ep.Routers {
+			if router == nil {
+				continue
+			}
+			collectVarRefs(router.Params, referenced)
+			collectVarRefs(router.From.Path, referenced)
+			collectVarRefs(router.From.Configuration, referenced)
+			collectVarRefs(router.From.Processors, referenced)
+			collectVarRefs(router.To.Path, referenced)
+			collectVarRefs(router.To.Configuration, referenced)
+			collectVarRefs(router.To.Processors, referenced)
+		}
+	}
+
+	missing := make([]string, 0, len(referenced))
+	for name := range referenced {
+		if _, ok := vars[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	// map 遍历顺序不定，排序让报错信息稳定
+	sort.Strings(missing)
+	return missing
+}
+
+// collectVarRefs 递归收集配置值里的 `${vars.xxx}` 引用
+func collectVarRefs(value interface{}, referenced map[string]bool) {
+	switch v := value.(type) {
+	case string:
+		for _, m := range varsRefRegex.FindAllStringSubmatch(v, -1) {
+			// 只统计 vars. 前缀的键，msg./global. 等不是实例变量
+			if name, ok := strings.CutPrefix(strings.TrimSpace(m[1]), types.Vars+"."); ok && name != "" {
+				referenced[name] = true
+			}
+		}
+	case map[string]interface{}:
+		for _, sub := range v {
+			collectVarRefs(sub, referenced)
+		}
+	case types.Configuration:
+		for _, sub := range v {
+			collectVarRefs(sub, referenced)
+		}
+	case []interface{}:
+		for _, sub := range v {
+			collectVarRefs(sub, referenced)
+		}
+	case []string:
+		for _, sub := range v {
+			collectVarRefs(sub, referenced)
+		}
+	}
 }
 
 // IsFlowNode 判断是否是子规则链

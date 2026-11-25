@@ -267,3 +267,11 @@ func NewConfig(opts ...types.Option) types.Config {
 func WithConfig(config types.Config) types.RuleEngineOption {
 	return engine.WithConfig(config)
 }
+
+// WithVars is an option that instantiates the engine with a set of instance params
+// (see types.WithVars). Engines bound with it fail initialization on missing vars.
+//
+// WithVars 是用实例参数实例化引擎的选项（详见 types.WithVars）。
+func WithVars(vars map[string]string) types.RuleEngineOption {
+	return types.WithVars(vars)
+}

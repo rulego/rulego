@@ -138,6 +138,17 @@ ruleEngine, ok := rulego.Get("rule01")
 rulego.Del("rule01")
 ```
 
+- Multiple instances (definition × params → instance): deploy the same rule chain logic as several independently running instances with different params (each with its own timers and subscriptions). Params are merged into the chain's `vars` at initialization time, so `${vars.xxx}` references take effect in node configs and endpoints:
+```go
+// Instantiate one definition per group; same-name keys override the DSL values, missing keys fall back to the chain defaults
+for key, params := range instances {
+    rulego.New("chainId@"+key, ruleFile, rulego.WithConfig(config), rulego.WithVars(params))
+}
+// Reload keeps the bound params; pass WithVars again to change them
+inst, _ := rulego.Get("chainId@2")
+inst.ReloadSelf(newRuleFile)
+```
+
 - Config:[Documentation](https://rulego.cc/en/pages/config/)
 ```go
 // Create a default configuration

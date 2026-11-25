@@ -18,6 +18,7 @@ package types
 
 import (
 	"context"
+	"errors"
 
 	"github.com/rulego/rulego/api/types/metrics"
 )
@@ -113,6 +114,63 @@ func WithRuleEnginePool(ruleEnginePool RuleEnginePool) RuleEngineOption {
 func WithMaxReloadWaiters(maxWaiters int64) RuleEngineOption {
 	return func(re RuleEngine) error {
 		re.SetMaxReloadWaiters(maxWaiters)
+		return nil
+	}
+}
+
+// InstanceVars is an optional extension interface for engines that support
+// running one chain definition as multiple parameterized instances. It is not
+// part of the RuleEngine interface; callers reach it through a type assertion.
+//
+// InstanceVars 是支持链级实例化的可选扩展接口，不在 RuleEngine 接口内，
+// 调用方通过类型断言使用。
+type InstanceVars interface {
+	// SetInstanceVars replaces the instance vars as a whole.
+	// Takes effect on the next init/reload. An empty map binds zero vars;
+	// once bound, an engine stays an instance for its lifetime.
+	// SetInstanceVars 整体替换实例参数，下一次初始化/重载生效。
+	// 空 map 表示零个参数；绑定后该引擎在其生命周期内始终是实例。
+	SetInstanceVars(vars map[string]string)
+
+	// Vars returns a copy of the instance vars, nil for a plain engine.
+	// Vars 返回实例参数的副本，普通引擎返回 nil。
+	Vars() map[string]string
+}
+
+// WithVars instantiates the engine with a set of instance vars, so the same
+// definition can run as N independent chains (each with its own timers and
+// subscriptions):
+//
+//	pool.New("chainId@1", dsl, rulego.WithConfig(cfg), rulego.WithVars(params))
+//	inst.ReloadSelf(newDsl)                     // vars retained
+//	inst.ReloadSelf(newDsl, rulego.WithVars(p)) // vars replaced
+//
+// WithVars 用一组实例参数实例化引擎：同一份定义可以按不同参数运行成 N 份
+// 相互独立的链（各自的定时器、订阅）。
+//
+// Binding changes three things; engines created without it behave exactly as before:
+//   - vars are merged into configuration.vars before init (same-name keys
+//     override the DSL values), so node configs and endpoints take the
+//     instance values at init time with no runtime lookup;
+//   - ruleChain.id is rewritten to the engine id, so instances sharing one
+//     definition do not cross-route endpoints or timers; the definition id is
+//     not registered as a pool alias, instances are addressed by engine id only;
+//   - a `${vars.xxx}` reference with no value fails initialization and lists
+//     the missing names.
+//
+// 绑定后有三点不同，不经 WithVars 的引擎行为与之前完全一致：
+//   - 参数在初始化前合并进 configuration.vars（同名覆盖 DSL 里的值），节点配置与
+//     端点在初始化期直接取到实例值，运行期不再查找；
+//   - ruleChain.id 归一成引擎 id，共用同一份定义的多个实例不会串台；定义 id 不登记为
+//     池别名，实例只按引擎 id 寻址；
+//   - `${vars.xxx}` 引用缺值时初始化报错并列出变量名。
+func WithVars(vars map[string]string) RuleEngineOption {
+	return func(re RuleEngine) error {
+		iv, ok := re.(InstanceVars)
+		if !ok {
+			return errors.New("WithVars: engine does not support instance vars")
+		}
+		iv.SetInstanceVars(vars)
 		return nil
 	}
 }

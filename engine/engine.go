@@ -70,6 +70,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,6 +78,7 @@ import (
 
 	"github.com/rulego/rulego/api/types/metrics"
 	"github.com/rulego/rulego/utils/cache"
+	"github.com/rulego/rulego/utils/dsl"
 
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/builtin/aspect"
@@ -232,6 +234,14 @@ type RuleEngine struct {
 	// 当 NewRuleEngine 的 id 与 def.ruleChain.id 不同时，ruleChain.id 会被记为别名。
 	aliases []string
 
+	// instanceVars 是经 WithVars 绑定的实例参数，每次初始化/重载前合并进
+	// configuration.vars（同名覆盖、缺省沿用），重载不重新传参时沿用上一次的。
+	// 非 nil 即实例化引擎，nil 表示普通引擎。
+	instanceVars map[string]string
+
+	// varsMu 保护 instanceVars（选项应用与 Vars() 查询可能并发）
+	varsMu sync.Mutex
+
 	// rootRuleChainCtx is the context of the root rule chain containing
 	// all nodes and their relationships
 	// rootRuleChainCtx 是根规则链的上下文，包含所有节点及其关系
@@ -351,6 +361,57 @@ func NewRuleEngine(id string, def []byte, opts ...types.RuleEngineOption) (*Rule
 // Aliases 返回引擎的别名（除主 id 外可用于 Pool.Get 的查找键）。
 func (e *RuleEngine) Aliases() []string {
 	return e.aliases
+}
+
+// SetInstanceVars 绑定实例参数（整体替换），下一次初始化/重载生效。实现 types.InstanceVars。
+func (e *RuleEngine) SetInstanceVars(vars map[string]string) {
+	m := make(map[string]string, len(vars))
+	for k, v := range vars {
+		m[k] = v
+	}
+	e.varsMu.Lock()
+	e.instanceVars = m
+	e.varsMu.Unlock()
+}
+
+// Vars 返回实例参数的副本，普通引擎返回 nil。
+func (e *RuleEngine) Vars() map[string]string {
+	e.varsMu.Lock()
+	defer e.varsMu.Unlock()
+	if e.instanceVars == nil {
+		return nil
+	}
+	m := make(map[string]string, len(e.instanceVars))
+	for k, v := range e.instanceVars {
+		m[k] = v
+	}
+	return m
+}
+
+// isInstance 是否经 WithVars 绑定过实例参数（绑定后不可解除）
+func (e *RuleEngine) isInstance() bool {
+	e.varsMu.Lock()
+	defer e.varsMu.Unlock()
+	return e.instanceVars != nil
+}
+
+// bindInstanceDef 在实例化引擎初始化前改写定义（id 归一、端点自引用路由改写、参数合并，
+// 见 dsl.BindInstanceDef）。`${vars.xxx}` 引用缺值时报错并列出变量名，不带着占位符启动。
+func (e *RuleEngine) bindInstanceDef(src []byte) ([]byte, error) {
+	def, err := e.Config.Parser.DecodeRuleChain(src)
+	if err != nil {
+		return nil, err
+	}
+
+	e.varsMu.Lock()
+	instanceVars := e.instanceVars
+	e.varsMu.Unlock()
+
+	varsMap := dsl.BindInstanceDef(&def, e.id, instanceVars)
+	if missing := dsl.CheckMissingVars(def, varsMap); len(missing) > 0 {
+		return nil, fmt.Errorf("missing vars: %s", strings.Join(missing, ", "))
+	}
+	return e.Config.Parser.EncodeRuleChain(def)
 }
 
 // Id returns the unique identifier of the rule engine instance.
@@ -499,10 +560,25 @@ func (e *RuleEngine) ReloadSelf(dsl []byte, opts ...types.RuleEngineOption) erro
 }
 
 func (e *RuleEngine) reloadSelf(dsl []byte, opts ...types.RuleEngineOption) error {
+	prevVars := e.Vars()
+
 	// Apply the options to the RuleEngine.
 	// 将选项应用于 RuleEngine。
 	for _, opt := range opts {
 		_ = opt(e)
+	}
+
+	// 实例化引擎：合并参数、归一 id、校验缺变量都在初始化前改写定义，
+	// 节点配置与端点统一取到实例值。普通引擎的定义原样使用。
+	if e.isInstance() {
+		var err error
+		if dsl, err = e.bindInstanceDef(dsl); err != nil {
+			// 引擎继续按旧定义运行，参数也要回到本次绑定前的，否则 Vars() 与运行中的定义不一致
+			e.varsMu.Lock()
+			e.instanceVars = prevVars
+			e.varsMu.Unlock()
+			return err
+		}
 	}
 
 	// Check if engine is shutting down, if so, reject reload operation

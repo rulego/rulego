@@ -145,6 +145,17 @@ ruleEngine, ok := rulego.Get("rule01")
 rulego.Del("rule01")
 ```
 
+- 多实例（定义 × 参数 → 实例）：同一份规则链逻辑，用不同参数部署多份独立运行的实例（各自的定时器、订阅），参数在初始化期合并进链的 `vars`（`${vars.xxx}` 引用统一生效）：
+```go
+//同一份定义按组实例化；同名覆盖 DSL 里的值，没传的沿用链默认值
+for key, params := range instances {
+    rulego.New("chainId@"+key, ruleFile, rulego.WithConfig(config), rulego.WithVars(params))
+}
+//重载沿用已绑定的参数；要改参数就再传一次 WithVars
+inst, _ := rulego.Get("chainId@2")
+inst.ReloadSelf(newRuleFile)
+```
+
 - 配置：[文档](https://rulego.cc/pages/config/)
 ```go
 //创建一个默认的配置
