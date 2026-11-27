@@ -217,6 +217,9 @@ func (s *Server) initRestEndpoint(ep endpointApi.HttpEndpoint) (endpointApi.Http
 	s.registerMCPRoutes(ep)
 	s.registerOverviewRoutes(ep)
 
+	// 模块自带路由：容器里实现 RouteContributor 的服务（SPI，见 services/routes.go）
+	s.registerModuleRoutes(ep)
+
 	// 静态资源映射（gzip/Cache-Control/HEAD 见 static.go）
 	if s.config.ResourceMapping != "" {
 		SetGzipEnabled(!s.config.DisableGzip)
