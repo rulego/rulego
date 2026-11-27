@@ -13,6 +13,7 @@ import (
 	"github.com/rulego/rulego/server/app"
 	"github.com/rulego/rulego/server/config"
 	"github.com/rulego/rulego/server/services"
+	"github.com/rulego/rulego/server/utils"
 	"github.com/rulego/rulego/utils/fs"
 )
 
@@ -48,8 +49,9 @@ func (m *Module) Init(ctx *app.ModuleContext) error {
 func (m *Module) Start(_ context.Context) error { return nil }
 func (m *Module) Stop(_ context.Context) error  { return nil }
 
-// MaskedValue GET 脱敏返回的占位值；POST 收到该值时视为「保持原值」不落库
-const MaskedValue = "******"
+// MaskedValue GET 脱敏返回的占位值；POST 收到该值时视为「保持原值」不落库。
+// 值定义在公开的 server/utils，嵌入方与内置实现共用同一占位符
+const MaskedValue = utils.MaskedValue
 
 // IsSensitiveKey 按键名命名约定判定敏感（global 常用于存放密钥类配置）；
 // 词表维护在 config 包，与 /config/global 相关路径共用一份

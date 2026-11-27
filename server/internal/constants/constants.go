@@ -1,6 +1,10 @@
 package constants
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/rulego/rulego/server/utils"
+)
 
 const (
 	DirWorkflows          = "workflows"
@@ -79,10 +83,10 @@ var ServerVersion = "1.0.0"
 
 // 权限资源名（authWithPermission 的 resource 入参）
 const (
-	ResourceRule  = "rule"
-	ResourceLog   = "log"
-	ResourceUser  = "user"
-	ResourceAudit = "audit"
+	ResourceRule   = "rule"
+	ResourceLog    = "log"
+	ResourceUser   = "user"
+	ResourceAudit  = "audit"
 	ResourceConfig = "config"
 	ResourceIot    = "iot"
 )
@@ -139,9 +143,7 @@ func IsValidId(id string) bool {
 }
 
 // IsSafeId 宽松校验（store 层兜底）：拒绝路径分隔符与 ".." 段；允许点号以兼容历史数据。
+// 规则单一事实源在公开的 server/utils.IsSafeId，嵌入方与内置实现共用
 func IsSafeId(id string) bool {
-	if id == "" || len(id) > 256 {
-		return false
-	}
-	return !strings.ContainsAny(id, "/\\") && !strings.Contains(id, "..")
+	return utils.IsSafeId(id)
 }
