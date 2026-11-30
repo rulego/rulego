@@ -3,8 +3,10 @@ package endpoint
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -464,6 +466,186 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 		}
 		return true
 	}).Wait().End())
+
+	// 实例管理。实例运行 id 为 链id@键，参数内嵌链 DSL 的 additionalInfo.instances，
+	// 增删改启停都写回链文件；带实例的链本身不运行，只有实例运行。
+	// GET /rules/:id/instances - 实例列表（含运行状态）
+	ep.GET(endpoint.NewRouter().From(base + "/rules/:id/instances").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		chainId := metadataValue(exchange, constants.KeyId)
+		if !validateId(chainId) {
+			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
+			return false
+		}
+		instSvc, ok := getService[services.InstanceService](s, exchange, services.KeyRuleInstanceService)
+		if !ok {
+			return false
+		}
+		items, err := instSvc.ListInstances(metadataUsername(exchange), chainId)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				exchange.Out.SetStatusCode(http.StatusNotFound)
+			} else {
+				writeInternalError(exchange, err)
+			}
+			return false
+		}
+		writeJSON(exchange, map[string]interface{}{"items": items, "total": len(items)})
+		return true
+	}).End())
+
+	// POST /rules/:id/instances - 新增实例
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/instances").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		chainId := metadataValue(exchange, constants.KeyId)
+		if !validateId(chainId) {
+			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
+			return false
+		}
+		instSvc, ok := getService[services.InstanceService](s, exchange, services.KeyRuleInstanceService)
+		if !ok {
+			return false
+		}
+		var inst model.ChainInstance
+		if err := json.Unmarshal(exchange.In.Body(), &inst); err != nil {
+			writeBadRequest(exchange, err)
+			return false
+		}
+		if err := instSvc.CreateInstance(metadataUsername(exchange), chainId, inst); err != nil {
+			s.auditWriteError(exchange, "rule:instance", "create", "rule:"+chainId+"@"+inst.Key, err)
+			writeBadRequest(exchange, err)
+			return false
+		}
+		s.auditRecord(exchange, model.AuditEvent{
+			Actor:  metadataUsername(exchange),
+			Action: "rule:instance",
+			Op:     "create",
+			Target: "rule:" + chainId + "@" + inst.Key,
+			Result: model.AuditResultOK,
+		})
+		return true
+	}).End())
+
+	// PUT /rules/:id/instances/:key - 更新实例（名称/参数/启停）
+	ep.PUT(endpoint.NewRouter().From(base + "/rules/:id/instances/:key").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		chainId, key := metadataValue(exchange, constants.KeyId), metadataValue(exchange, "key")
+		if !validateId(chainId) || !model.IsValidInstanceKey(key) {
+			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id or instance key"))
+			return false
+		}
+		instSvc, ok := getService[services.InstanceService](s, exchange, services.KeyRuleInstanceService)
+		if !ok {
+			return false
+		}
+		var inst model.ChainInstance
+		if err := json.Unmarshal(exchange.In.Body(), &inst); err != nil {
+			writeBadRequest(exchange, err)
+			return false
+		}
+		if err := instSvc.UpdateInstance(metadataUsername(exchange), chainId, key, inst); err != nil {
+			s.auditWriteError(exchange, "rule:instance", "update", "rule:"+chainId+"@"+key, err)
+			writeBadRequest(exchange, err)
+			return false
+		}
+		s.auditRecord(exchange, model.AuditEvent{
+			Actor:  metadataUsername(exchange),
+			Action: "rule:instance",
+			Op:     "update",
+			Target: "rule:" + chainId + "@" + key,
+			Result: model.AuditResultOK,
+		})
+		return true
+	}).End())
+
+	// DELETE /rules/:id/instances/:key - 删除实例
+	ep.DELETE(endpoint.NewRouter().From(base + "/rules/:id/instances/:key").Process(s.authWithPermission("rule", "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		chainId, key := metadataValue(exchange, constants.KeyId), metadataValue(exchange, "key")
+		if !validateId(chainId) || !model.IsValidInstanceKey(key) {
+			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id or instance key"))
+			return false
+		}
+		instSvc, ok := getService[services.InstanceService](s, exchange, services.KeyRuleInstanceService)
+		if !ok {
+			return false
+		}
+		if err := instSvc.DeleteInstance(metadataUsername(exchange), chainId, key); err != nil {
+			s.auditWriteError(exchange, "rule:instance", "delete", "rule:"+chainId+"@"+key, err)
+			writeBadRequest(exchange, err)
+			return false
+		}
+		s.auditRecord(exchange, model.AuditEvent{
+			Actor:  metadataUsername(exchange),
+			Action: "rule:instance",
+			Op:     "delete",
+			Target: "rule:" + chainId + "@" + key,
+			Result: model.AuditResultOK,
+		})
+		writeNoContent(exchange)
+		return true
+	}).End())
+
+	// POST /rules/:id/instances/:key/operate/:type - 启停单个实例（start/stop）。
+	// 拿实例运行 id 调 /rules/:id/operate/:type 效果相同
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/instances/:key/operate/:type").Process(s.authWithPermission("rule", "operate")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		chainId, key := metadataValue(exchange, constants.KeyId), metadataValue(exchange, "key")
+		opType := metadataValue(exchange, constants.KeyType)
+		if !validateId(chainId) || !model.IsValidInstanceKey(key) {
+			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id or instance key"))
+			return false
+		}
+		instSvc, ok := getService[services.InstanceService](s, exchange, services.KeyRuleInstanceService)
+		if !ok {
+			return false
+		}
+		if err := instSvc.OperateInstance(metadataUsername(exchange), chainId, key, opType); err != nil {
+			s.auditWriteError(exchange, "rule:instance", opType, "rule:"+chainId+"@"+key, err)
+			writeBadRequest(exchange, err)
+			return false
+		}
+		s.auditRecord(exchange, model.AuditEvent{
+			Actor:  metadataUsername(exchange),
+			Action: "rule:instance",
+			Op:     opType,
+			Target: "rule:" + chainId + "@" + key,
+			Result: model.AuditResultOK,
+		})
+		return true
+	}).End())
+
+	// POST /rules/:id/try/:msgType - 用一组临时变量试跑一次：编译一次性引擎、跑完即弃，
+	// 不进引擎池不落库。body=消息体（同 execute）；变量放查询参数 vars（JSON 对象，
+	// 同名键覆盖链默认值）；_fromNodeId/_onlyNodeId 与 execute 同义
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/try/:msgType").
+		Process(s.authWithPermission("rule", "execute")).
+		Process(s.transformRuleMsg).Process(s.resolveStartNode).
+		Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+			chainId := metadataValue(exchange, constants.KeyId)
+			if !validateId(chainId) {
+				writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
+				return false
+			}
+			instSvc, ok := getService[services.InstanceService](s, exchange, services.KeyRuleInstanceService)
+			if !ok {
+				return false
+			}
+			msg := exchange.In.GetMsg()
+			vars := map[string]string{}
+			if raw := msg.Metadata.GetValue("vars"); raw != "" {
+				if err := json.Unmarshal([]byte(raw), &vars); err != nil {
+					writeBadRequest(exchange, fmt.Errorf("invalid vars: %v", err))
+					return false
+				}
+				// vars 是试跑接口的保留参数，不是消息元数据
+				msg.Metadata.Delete("vars")
+			}
+			out, err := instSvc.TryRun(metadataUsername(exchange), chainId, vars, *msg)
+			if err != nil {
+				exchange.Out.SetStatusCode(http.StatusBadRequest)
+				exchange.Out.SetBody([]byte(err.Error()))
+				return false
+			}
+			exchange.Out.Headers().Set("Content-Type", "application/json")
+			exchange.Out.SetBody([]byte(out.GetData()))
+			return true
+		}).End())
 
 	// POST /rules/:id/v1/chat/completions - OpenAI 兼容路由
 	// from 配置标记 streaming=true：fasthttp endpoint 据此走流式执行路径

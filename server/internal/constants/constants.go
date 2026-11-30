@@ -128,6 +128,12 @@ const (
 	AddiKeyDescription = "description"
 )
 
+// 链 additionalInfo 里的多实例相关键：instances 是实例参数（唯一事实源），params 是变量声明（标签/类型/必填）
+const (
+	KeyInstances = "instances"
+	KeyParams    = "params"
+)
+
 const (
 	LoadLuaLibs = "load_lua_libs"
 )

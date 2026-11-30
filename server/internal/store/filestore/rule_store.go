@@ -17,6 +17,7 @@ import (
 	"github.com/rulego/rulego/server/config"
 	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/server/internal/utils/file"
+	"github.com/rulego/rulego/server/model"
 	"github.com/rulego/rulego/utils/fs"
 	"github.com/rulego/rulego/utils/str"
 )
@@ -52,8 +53,8 @@ type RuleIndex struct {
 	SchemaVersion int `json:"v,omitempty"`
 }
 
-// ruleIndexSchemaVersion 当前索引结构版本（v2 起含 Description/Message/FirstEndpointType/MTime；v3 起含 Agent）
-const ruleIndexSchemaVersion = 3
+// ruleIndexSchemaVersion 当前索引结构版本（v2 起含 Description/Message/FirstEndpointType/MTime；v3 起含 Agent；v4 起含 Instances）
+const ruleIndexSchemaVersion = 4
 
 // RuleMeta 规则链元数据
 type RuleMeta struct {
@@ -73,6 +74,8 @@ type RuleMeta struct {
 	Agent bool `json:"agent,omitempty"`
 	// MTime DSL 文件 mtime（UnixNano）。reconcile 据此识别被绕过 API 覆写的文件。
 	MTime int64 `json:"mtime,omitempty"`
+	// Instances 实例摘要（多实例链的列表标记与树内子级数据源）
+	Instances []model.InstanceMeta `json:"instances,omitempty"`
 }
 
 // NewRuleStore 创建规则链文件存储。
@@ -268,6 +271,10 @@ func (m RuleMeta) summaryRuleChain() types.RuleChain {
 	}
 	if m.Message != "" {
 		addi[constants.AddiKeyMessage] = m.Message
+	}
+	// 实例摘要（键/名称/启停/变量）；链列表接口会补上实时运行状态
+	if len(m.Instances) > 0 {
+		addi[constants.KeyInstances] = m.Instances
 	}
 	summary := types.RuleChain{
 		RuleChain: types.RuleChainBaseInfo{
@@ -629,6 +636,7 @@ func (d *RuleStore) createIndex(ruleChain types.RuleChain, mtime int64) {
 		Agent:             agent,
 		MTime:             mtime,
 		SystemAgent:       systemAgent,
+		Instances:         model.InstanceMetas(model.ParseInstances(&ruleChain)),
 	}
 	d.Lock()
 	defer d.Unlock()

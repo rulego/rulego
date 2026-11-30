@@ -38,6 +38,18 @@ type ChainLifecycleListener interface {
 	OnDeleted(event ChainLifecycleEvent)
 }
 
+// InstanceService 规则链多实例管理服务。实例参数内嵌链 DSL 的 additionalInfo.instances，
+// 运行 id 为 链id@key；各方法的语义见 rule 模块 instances.go
+type InstanceService interface {
+	ListInstances(username, chainId string) ([]model.ChainInstanceStatus, error)
+	CreateInstance(username, chainId string, inst model.ChainInstance) error
+	UpdateInstance(username, chainId, key string, inst model.ChainInstance) error
+	DeleteInstance(username, chainId, key string) error
+	OperateInstance(username, chainId, key, opType string) error
+	// TryRun 用一组临时变量试跑一次（不落库不进引擎池），返回链路末端消息
+	TryRun(username, chainId string, vars map[string]string, msg types.RuleMsg) (types.RuleMsg, error)
+}
+
 // BaseChainLifecycleListener 全部事件的空实现，嵌入后只覆盖关心的方法即可。
 type BaseChainLifecycleListener struct{}
 

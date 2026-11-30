@@ -18,6 +18,7 @@ import (
 	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/server/internal/engine"
 	"github.com/rulego/rulego/server/internal/modules/runlog"
+	"github.com/rulego/rulego/server/model"
 	"github.com/rulego/rulego/server/services"
 	"github.com/rulego/rulego/server/store"
 	"github.com/rulego/rulego/utils/json"
@@ -96,6 +97,9 @@ func (m *Module) Init(ctx *app.ModuleContext) error {
 	if err := ctx.Container.Register(services.KeyRuleManager, services.RuleAdminService(m)); err != nil {
 		return err
 	}
+	if err := ctx.Container.Register(services.KeyRuleInstanceService, services.InstanceService(m)); err != nil {
+		return err
+	}
 	if err := ctx.Container.Register(services.KeyEngineManager, services.EngineManager(m.engine)); err != nil {
 		return err
 	}
@@ -129,20 +133,70 @@ func (m *Module) getUserEngine(username string) (services.UserEngine, error) {
 
 // ChainCatalog 实现
 
+// List 规则链列表。带实例的链在 additionalInfo.instances 带实例摘要（含实时运行状态），
+// 列表本身只返回链，一条链一行
 func (m *Module) List(username, keywords string, root *bool, disabled *bool, category string, size, page int) ([]types.RuleChain, int, error) {
 	ue, err := m.getUserEngine(username)
 	if err != nil {
 		return nil, 0, err
 	}
-	return ue.RuleStore().List(username, keywords, root, disabled, category, size, page)
+	list, total, err := ue.RuleStore().List(username, keywords, root, disabled, category, size, page)
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range list {
+		m.fillInstanceRunning(ue, &list[i])
+	}
+	return list, total, nil
 }
 
+// fillInstanceRunning 链摘要里的实例摘要来自索引，只有启停标记，这里补上实时运行状态
+func (m *Module) fillInstanceRunning(ue services.UserEngine, summary *types.RuleChain) {
+	raw, ok := summary.RuleChain.AdditionalInfo[constants.KeyInstances]
+	if !ok {
+		return
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return
+	}
+	var metas []model.InstanceMeta
+	if json.Unmarshal(b, &metas) != nil {
+		return
+	}
+	for i := range metas {
+		_, metas[i].Running = ue.GetEngine(model.InstanceId(summary.RuleChain.ID, metas[i].Key))
+	}
+	summary.RuleChain.AdditionalInfo[constants.KeyInstances] = metas
+}
+
+// Get 取链的 DSL。传实例运行 id（链id@key）时返回实例的完整 DSL：
+// id 已归一、参数已合并。id 本身是一条链时优先按链返回（链 id 可含实例连接符）
 func (m *Module) Get(username, chainId string) ([]byte, error) {
 	ue, err := m.getUserEngine(username)
 	if err != nil {
 		return nil, err
 	}
-	return ue.RuleStore().Get(username, chainId)
+	def, err := ue.RuleStore().Get(username, chainId)
+	if err == nil {
+		return def, nil
+	}
+	if chainId, key, ok := model.SplitInstanceId(chainId); ok {
+		chainDef, err := ue.RuleStore().Get(username, chainId)
+		if err != nil {
+			return nil, err
+		}
+		var chain types.RuleChain
+		if err := json.Unmarshal(chainDef, &chain); err != nil {
+			return nil, err
+		}
+		inst, ok := model.FindInstance(model.ParseInstances(&chain), key)
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return model.ExpandInstanceDSL(chainDef, inst, model.InstanceId(chainId, key))
+	}
+	return nil, err
 }
 
 func (m *Module) GetAsRuleChain(username, chainId string) (types.RuleChain, error) {
@@ -210,6 +264,10 @@ func (m *Module) ExecuteAndWait(username, chainId string, msg types.RuleMsg, opt
 // RuleAdminService 实现
 
 func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
+	// 实例运行 id 不能当链保存：实例的逻辑在所属链上改，存进来会多出一条与实例同名的链
+	if owner, key, ok := m.resolveInstance(username, chainId); ok {
+		return fmt.Errorf("%s is an instance (key %s) of rule chain %s, edit the chain instead", chainId, key, owner)
+	}
 	unlock := m.lockChainOp(username, chainId)
 	defer unlock()
 	ue, err := m.getUserEngine(username)
@@ -222,6 +280,16 @@ func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
 	}
 	// 链 ID 统一为存储键 chainId
 	ruleChain.RuleChain.ID = chainId
+	// 实例只经实例管理接口修改。已有链沿用存储里的实例，提交内容里的同名键不作数：
+	// 编辑器整包回写带的是打开那一刻的实例，照单全收会把期间的实例变更回退。
+	// 只有新建的链（导入、复制）才接受提交的实例
+	if stored, err := ue.RuleStore().GetAsRuleChain(username, chainId); err == nil {
+		if instances := model.ParseInstances(&stored); len(instances) > 0 {
+			model.SetInstances(&ruleChain, instances)
+		} else if ruleChain.RuleChain.AdditionalInfo != nil {
+			delete(ruleChain.RuleChain.AdditionalInfo, constants.KeyInstances)
+		}
+	}
 	// systemAgent 标记只由服务端管理：DefaultUsername 命名空间按磁盘目录注入
 	// （磁盘模板本身不带标记，不能依赖提交方传入）；其他命名空间一律剥离，
 	// 防止伪装系统智能体
@@ -247,6 +315,22 @@ func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
 	if err = validateChainBuild(b); err != nil {
 		return fmt.Errorf("validate chain: %w", err)
 	}
+	// 实例整体校验；链会上线时，每个启用的实例再按各自的参数完整构建一遍。
+	// 放在落库前：否则实例部署失败会带着旧逻辑继续跑，而文件已经是新逻辑
+	if instances := model.ParseInstances(&ruleChain); len(instances) > 0 {
+		if err = model.ValidateInstances(&ruleChain, instances); err != nil {
+			return fmt.Errorf("validate instances: %w", err)
+		}
+		if !ruleChain.RuleChain.Disabled {
+			for _, inst := range instances {
+				if inst.Enabled {
+					if err := validateInstanceBuild(b, inst); err != nil {
+						return fmt.Errorf("validate instance %s: %w", inst.Key, err)
+					}
+				}
+			}
+		}
+	}
 	if err = ue.RuleStore().Save(username, chainId, b); err != nil {
 		return err
 	}
@@ -269,7 +353,26 @@ func validateChainBuild(def []byte) error {
 	return nil
 }
 
+// validateInstanceBuild 用 WithVars 把链定义和一组实例参数完整构建一遍（不入池）：
+// 引用到的变量缺值、节点未注册、Init 失败都在此暴露
+func validateInstanceBuild(chainDsl []byte, inst model.ChainInstance) error {
+	def, err := model.InstanceDefinition(chainDsl)
+	if err != nil {
+		return err
+	}
+	eng, err := rulegoengine.NewRuleEngine("validate-instance-build", def, types.WithVars(inst.Vars))
+	if err != nil {
+		return err
+	}
+	eng.Stop(context.Background())
+	return nil
+}
+
 func (m *Module) Deploy(username, chainId string) error {
+	// 执行、状态这些运行期接口都认实例运行 id，启停保持一致：传实例 id 就是启停该实例
+	if owner, key, ok := m.resolveInstance(username, chainId); ok {
+		return m.OperateInstance(username, owner, key, "start")
+	}
 	unlock := m.lockChainOp(username, chainId)
 	defer unlock()
 	return m.deployLocked(username, chainId)
@@ -293,8 +396,11 @@ func (m *Module) deployLocked(username, chainId string) error {
 	if err != nil {
 		return err
 	}
-	ruleEngine, ok := ue.GetEngine(chainId)
-	if ok {
+	if model.HasInstances(&ruleChain) {
+		// 带实例的链：对齐实例运行态，链本身不进池。保存/部署全量重建在跑的实例——
+		// 模板（链 DSL）变了要让新逻辑对每个实例生效，只动参数才走实例接口的精准重建
+		err = m.refreshInstances(ue, chainId, def)
+	} else if ruleEngine, ok := ue.GetEngine(chainId); ok {
 		err = ruleEngine.ReloadSelf(def)
 	} else {
 		_, err = ue.Pool().New(chainId, def, rulego.WithConfig(ue.RuleConfig()))
@@ -307,6 +413,9 @@ func (m *Module) deployLocked(username, chainId string) error {
 }
 
 func (m *Module) Undeploy(username, chainId string) error {
+	if owner, key, ok := m.resolveInstance(username, chainId); ok {
+		return m.OperateInstance(username, owner, key, "stop")
+	}
 	unlock := m.lockChainOp(username, chainId)
 	defer unlock()
 	return m.undeployLocked(username, chainId)
@@ -329,7 +438,8 @@ func (m *Module) undeployLocked(username, chainId string) error {
 	if err = json.Unmarshal(def, &ruleChain); err != nil {
 		return err
 	}
-	ue.Pool().Del(chainId)
+	// 实例的 enabled 标记保留，重新部署时恢复同一组实例
+	ue.StopChain(chainId)
 	ruleChain.RuleChain.Disabled = true
 	b, err := json.Marshal(ruleChain)
 	if err != nil {
@@ -408,7 +518,11 @@ func (m *Module) Delete(username, chainId string) error {
 	if m.isSystemAgent(chain) || m.isSystemAgentID(username, chainId) {
 		return fmt.Errorf("系统内置智能体不允许删除")
 	}
-	ue.Pool().Del(chainId)
+	// 实例随链文件一起删除，运行中的实例与调试数据一并清理
+	ue.StopChain(chainId)
+	for _, inst := range model.ParseInstances(&chain) {
+		runlog.DefaultDebugDataStore.Clear(username, model.InstanceId(chainId, inst.Key))
+	}
 	if err = ue.RuleStore().Delete(username, chainId); err != nil {
 		return err
 	}
@@ -418,9 +532,21 @@ func (m *Module) Delete(username, chainId string) error {
 	return nil
 }
 
+// rejectInstance 实例运行 id 不能当链 id 用：实例的基础信息和配置随所属链，
+// 单独保存会多出一条与实例同名的链
+func (m *Module) rejectInstance(username, chainId string) error {
+	if _, _, ok := m.resolveInstance(username, chainId); ok {
+		return fmt.Errorf("%s is an instance, change it through the instance API of its rule chain", chainId)
+	}
+	return nil
+}
+
 func (m *Module) SaveBaseInfo(username, chainId string, baseInfo types.RuleChainBaseInfo) error {
 	if chainId == "" {
 		return errors.New("chainId is empty")
+	}
+	if err := m.rejectInstance(username, chainId); err != nil {
+		return err
 	}
 	unlock := m.lockChainOp(username, chainId)
 	defer unlock()
@@ -456,8 +582,8 @@ func (m *Module) SaveBaseInfo(username, chainId string, baseInfo types.RuleChain
 		}
 		return ue.RuleStore().Save(username, chainId, formatted)
 	}
-	// 引擎未命中不等于链不存在：已下线的链不在引擎池里。存储已有该链时
-	// 在存储 DSL 副本上合并基础信息，保持下线状态，不重新上线
+	// 引擎未命中不等于链不存在：已下线的链和带实例的链本身都不在引擎池里。
+	// 存储已有该链时在存储 DSL 副本上合并基础信息，保持下线状态，不重新上线
 	if stored, err := ue.RuleStore().Get(username, chainId); err == nil {
 		var def types.RuleChain
 		if err := json.Unmarshal(stored, &def); err != nil {
@@ -473,7 +599,11 @@ func (m *Module) SaveBaseInfo(username, chainId string, baseInfo types.RuleChain
 		if err != nil {
 			return err
 		}
-		return ue.RuleStore().Save(username, chainId, formatted)
+		if err := ue.RuleStore().Save(username, chainId, formatted); err != nil {
+			return err
+		}
+		// 带实例的链：基础信息变更要重建运行中的实例才生效
+		return m.refreshInstances(ue, chainId, formatted)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -492,9 +622,11 @@ func (m *Module) SaveBaseInfo(username, chainId string, baseInfo types.RuleChain
 }
 
 // applyBaseInfo 把基础信息合并进链定义：保留定义里已有的 systemAgent 标记
-// （系统智能体编辑后仍保持受保护），其余字段以提交的 baseInfo 为准
+// （系统智能体编辑后仍保持受保护），其余字段以提交的 baseInfo 为准。
+// 实例只经实例管理接口修改，始终沿用链里现存的
 func (m *Module) applyBaseInfo(def *types.RuleChain, chainId string, baseInfo types.RuleChainBaseInfo) {
 	sysAgent, _ := def.RuleChain.GetAdditionalInfo(constants.KeySystemAgent)
+	oldInstances := model.ParseInstances(def)
 	def.RuleChain.AdditionalInfo = baseInfo.AdditionalInfo
 	if def.RuleChain.AdditionalInfo == nil {
 		def.RuleChain.AdditionalInfo = make(map[string]interface{})
@@ -502,6 +634,7 @@ func (m *Module) applyBaseInfo(def *types.RuleChain, chainId string, baseInfo ty
 	if sysAgent != nil {
 		def.RuleChain.AdditionalInfo[constants.KeySystemAgent] = sysAgent
 	}
+	model.SetInstances(def, oldInstances)
 	// Keep the chain ID aligned with the storage key.
 	def.RuleChain.ID = chainId
 	def.RuleChain.Name = baseInfo.Name
@@ -514,6 +647,9 @@ func (m *Module) SaveConfiguration(username, chainId string, key string, configu
 	if chainId == "" {
 		return errors.New("chainId is empty")
 	}
+	if err := m.rejectInstance(username, chainId); err != nil {
+		return err
+	}
 	unlock := m.lockChainOp(username, chainId)
 	defer unlock()
 	ue, err := m.getUserEngine(username)
@@ -523,7 +659,15 @@ func (m *Module) SaveConfiguration(username, chainId string, key string, configu
 	_ = ue.SaveSetting(constants.SettingKeyLatestChainId, chainId)
 	ruleEngine, ok := ue.GetEngine(chainId)
 	if !ok {
-		return m.saveConfigurationToStore(ue, username, chainId, key, configuration)
+		if err := m.saveConfigurationToStore(ue, username, chainId, key, configuration); err != nil {
+			return err
+		}
+		// 带实例的链：配置变更要重建运行中的实例才生效
+		stored, err := ue.RuleStore().Get(username, chainId)
+		if err != nil {
+			return err
+		}
+		return m.refreshInstances(ue, chainId, stored)
 	}
 	self, err := snapshotDefinition(ruleEngine)
 	if err != nil {

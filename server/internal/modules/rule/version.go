@@ -21,6 +21,9 @@ const (
 	versionSourceSave = "save"
 	// versionSourceRollback 回滚到更早版本时留存
 	versionSourceRollback = "rollback"
+	// versionSourceInstances 实例参数/启停变更（写回链文件但不记版本：
+	// 实例变更不是链逻辑变更，历史里也不该出现空来源条目）
+	versionSourceInstances = "instances"
 )
 
 // initVersioning 挂接版本快照监听并注册服务。
@@ -67,6 +70,9 @@ func (m *Module) writeVersionSnapshot(e services.ChainLifecycleEvent) {
 		return
 	}
 	source := m.takePending(e.Username, e.ChainId)
+	if source == versionSourceInstances {
+		return
+	}
 	if source == versionSourceSave {
 		// 草稿快照：配置 0 不写；与最新快照同内容跳过——重启（原样重存）不产生记录
 		if m.cfg != nil && m.cfg.RuleVersionDraftRetention <= 0 {
@@ -144,6 +150,11 @@ func stableDsl(dsl []byte) []byte {
 func (m *Module) setPending(username, chainId, source string) {
 	m.verSrcMu.Lock()
 	defer m.verSrcMu.Unlock()
+	// 惰性初始化：版本功能关闭（initVersioning 未跑）时 verPending 为 nil，
+	// 实例管理仍会打来源标记，写 nil map 会 panic
+	if m.verPending == nil {
+		m.verPending = make(map[string]string)
+	}
 	m.verPending[username+"\x00"+chainId] = source
 }
 

@@ -48,3 +48,4 @@ data/
 editor/
 cmd/server/rulego-server
 config.local.conf
+_dist/

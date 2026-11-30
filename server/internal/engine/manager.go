@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -21,10 +22,12 @@ import (
 	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/server/internal/modules/runlog"
 	"github.com/rulego/rulego/server/internal/runlogutil"
+	"github.com/rulego/rulego/server/model"
 	"github.com/rulego/rulego/server/services"
 	"github.com/rulego/rulego/server/store"
 	"github.com/rulego/rulego/utils/fs"
 	rulegopool "github.com/rulego/rulego/utils/pool"
+	"github.com/rulego/rulego/utils/str"
 
 	"github.com/rulego/rulego/components/action"
 )
@@ -523,7 +526,7 @@ func (ue *UserEngine) GetEngine(chainId string) (types.RuleEngine, bool) {
 	return ue.pool.Get(chainId)
 }
 
-// LoadRule 从存储加载规则链到引擎池
+// LoadRule 从存储加载规则链到引擎池。带实例的链只部署实例，链本身不进池
 func (ue *UserEngine) LoadRule(chainId string) error {
 	def, err := ue.ruleStore.Get(ue.username, chainId)
 	if err != nil {
@@ -532,13 +535,96 @@ func (ue *UserEngine) LoadRule(chainId string) error {
 	return ue.loadDef(chainId, def)
 }
 
-// loadDef 把 DSL 编译进引擎池（已存在则 reload）。
+// loadDef 把 DSL 编译进引擎池（已存在则 reload）；带实例的链改为对齐实例运行态。
+// 先按字节流探测 instances 键再反序列化：绝大多数链没有实例，
+// 冷启动逐链全量解析只为探测会让启动解析成本翻倍
 func (ue *UserEngine) loadDef(chainId string, def []byte) error {
+	if bytes.Contains(def, []byte(`"instances"`)) {
+		var ruleChain types.RuleChain
+		if err := json.Unmarshal(def, &ruleChain); err != nil {
+			return err
+		}
+		if model.HasInstances(&ruleChain) {
+			ue.ReconcileInstances(chainId, def, nil)
+			return nil
+		}
+	}
 	if ruleEngine, ok := ue.pool.Get(chainId); ok {
 		return ruleEngine.ReloadSelf(def)
 	}
 	_, err := ue.pool.New(chainId, def, rulego.WithConfig(ue.ruleConfig))
 	return err
+}
+
+// ReconcileInstances 让链的实例运行态与定义对齐：链未下线且实例 enabled 的在池里运行，
+// 其余（停用、已从定义移除）移出池，链本身不进池。
+// reload 里的实例若在运行则重建（参数变了）。实例参数经 WithVars 交给引擎绑定，
+// 引用到的变量缺值时部署失败。单个实例失败只记日志并放进返回值，不影响其余实例。
+func (ue *UserEngine) ReconcileInstances(chainId string, def []byte, reload map[string]bool) map[string]error {
+	var ruleChain types.RuleChain
+	if err := json.Unmarshal(def, &ruleChain); err != nil {
+		return map[string]error{chainId: err}
+	}
+	instanceDef, err := model.InstanceDefinition(def)
+	if err != nil {
+		return map[string]error{chainId: err}
+	}
+	ue.pool.Del(chainId)
+
+	failed := make(map[string]error)
+	running := make(map[string]bool)
+	online := !ruleChain.RuleChain.Disabled
+	for _, inst := range model.ParseInstances(&ruleChain) {
+		instanceId := model.InstanceId(chainId, inst.Key)
+		if !online || !inst.Enabled {
+			ue.pool.Del(instanceId)
+			continue
+		}
+		running[instanceId] = true
+		re, inPool := ue.pool.Get(instanceId)
+		if inPool && !reload[inst.Key] {
+			continue
+		}
+		if inPool {
+			err = re.ReloadSelf(instanceDef, rulego.WithVars(inst.Vars))
+		} else {
+			_, err = ue.pool.New(instanceId, instanceDef, rulego.WithConfig(ue.ruleConfig), rulego.WithVars(inst.Vars))
+		}
+		if err != nil {
+			ue.logger.Errorf("deploy instance %s error: %s", instanceId, err.Error())
+			failed[inst.Key] = err
+		}
+	}
+	ue.stopStaleInstances(chainId, running)
+	return failed
+}
+
+// StopChain 把链本身与它的全部实例移出引擎池
+func (ue *UserEngine) StopChain(chainId string) {
+	ue.pool.Del(chainId)
+	ue.stopStaleInstances(chainId, nil)
+}
+
+// stopStaleInstances 移出不再属于链的实例引擎（定义里已删除的实例）。链 id 可以含
+// 实例连接符，所以先按最后一个连接符认归属，再排除本身就是一条链的 id。
+func (ue *UserEngine) stopStaleInstances(chainId string, keep map[string]bool) {
+	prefix := chainId + model.InstanceIdSeparator
+	var stale []string
+	ue.pool.Range(func(key, _ any) bool {
+		id := str.ToString(key)
+		if keep[id] || !strings.HasPrefix(id, prefix) {
+			return true
+		}
+		if owner, _, ok := model.SplitInstanceId(id); ok && owner == chainId {
+			if _, err := ue.ruleStore.Get(ue.username, id); err != nil {
+				stale = append(stale, id)
+			}
+		}
+		return true
+	})
+	for _, id := range stale {
+		ue.pool.Del(id)
+	}
 }
 
 // SetMainChainId 设置主规则链
