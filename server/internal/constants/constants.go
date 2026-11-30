@@ -128,10 +128,12 @@ const (
 	AddiKeyDescription = "description"
 )
 
-// 链 additionalInfo 里的多实例相关键：instances 是实例参数（唯一事实源），params 是变量声明（标签/类型/必填）
+// 链 additionalInfo 里的多实例相关键：instances 是实例参数（唯一事实源），params 是变量声明（标签/类型/必填），
+// varKeys 是链声明过的变量键列表（列表摘要用，标记可按组实例化的模板链）
 const (
 	KeyInstances = "instances"
 	KeyParams    = "params"
+	KeyVarKeys   = "varKeys"
 )
 
 const (

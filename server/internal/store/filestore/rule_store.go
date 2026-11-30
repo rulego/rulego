@@ -53,8 +53,8 @@ type RuleIndex struct {
 	SchemaVersion int `json:"v,omitempty"`
 }
 
-// ruleIndexSchemaVersion 当前索引结构版本（v2 起含 Description/Message/FirstEndpointType/MTime；v3 起含 Agent；v4 起含 Instances）
-const ruleIndexSchemaVersion = 4
+// ruleIndexSchemaVersion 当前索引结构版本（v2 起含 Description/Message/FirstEndpointType/MTime；v3 起含 Agent；v4 起含 Instances；v5 起含 VarKeys）
+const ruleIndexSchemaVersion = 5
 
 // RuleMeta 规则链元数据
 type RuleMeta struct {
@@ -76,6 +76,8 @@ type RuleMeta struct {
 	MTime int64 `json:"mtime,omitempty"`
 	// Instances 实例摘要（多实例链的列表标记与树内子级数据源）
 	Instances []model.InstanceMeta `json:"instances,omitempty"`
+	// VarKeys 链配置里声明过的变量键（不含值）。列表据此标出「声明了参数、可按组实例化」的模板链
+	VarKeys []string `json:"varKeys,omitempty"`
 }
 
 // NewRuleStore 创建规则链文件存储。
@@ -275,6 +277,10 @@ func (m RuleMeta) summaryRuleChain() types.RuleChain {
 	// 实例摘要（键/名称/启停/变量）；链列表接口会补上实时运行状态
 	if len(m.Instances) > 0 {
 		addi[constants.KeyInstances] = m.Instances
+	}
+	// 声明过的变量键（不含值）：多实例模板链在列表页的标记
+	if len(m.VarKeys) > 0 {
+		addi[constants.KeyVarKeys] = m.VarKeys
 	}
 	summary := types.RuleChain{
 		RuleChain: types.RuleChainBaseInfo{
@@ -623,6 +629,11 @@ func (d *RuleStore) createIndex(ruleChain types.RuleChain, mtime int64) {
 		}
 	}
 	chainId := ruleChain.RuleChain.ID
+	var varKeys []string
+	for k := range str.ToStringMapString(ruleChain.RuleChain.Configuration[types.Vars]) {
+		varKeys = append(varKeys, k)
+	}
+	sort.Strings(varKeys)
 	meta := RuleMeta{
 		Name:              ruleChain.RuleChain.Name,
 		ID:                chainId,
@@ -637,6 +648,7 @@ func (d *RuleStore) createIndex(ruleChain types.RuleChain, mtime int64) {
 		MTime:             mtime,
 		SystemAgent:       systemAgent,
 		Instances:         model.InstanceMetas(model.ParseInstances(&ruleChain)),
+		VarKeys:           varKeys,
 	}
 	d.Lock()
 	defer d.Unlock()
