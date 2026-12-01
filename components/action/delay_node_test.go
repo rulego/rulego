@@ -376,4 +376,75 @@ func TestDelayNode(t *testing.T) {
 			}
 		})
 	})
+
+	//覆盖模式竞态：读 LastPendingMsgId 与加锁之间，定时器可能已投递并清空该 id。
+	//此时不能按旧 id 写回，否则写入的消息没有对应定时器，永不投递且永久占用 maxPendingMsgs 名额；
+	//应走新消息路径开始新的延迟周期
+	t.Run("OverwriteStalePendingId", func(t *testing.T) {
+		node, err := test.CreateAndInitNode(targetNodeType, types.Configuration{
+			"delayMs":   "100",
+			"overwrite": true,
+		}, Registry)
+		assert.Nil(t, err)
+		delayNode := node.(*DelayNode)
+		//模拟竞态窗口后观察到的状态：LastPendingMsgId 指向已投递、已不在队列里的 id
+		delayNode.LastPendingMsgId.Store("already-delivered-msg-id")
+
+		done := make(chan types.RuleMsg, 1)
+		test.NodeOnMsg(t, node, []test.Msg{{
+			MetaData: types.BuildMetadata(nil),
+			MsgType:  "ACTIVITY_EVENT",
+			Data:     "NEW",
+		}}, func(msg types.RuleMsg, relationType string, err error) {
+			assert.Nil(t, err)
+			assert.Equal(t, types.Success, relationType)
+			done <- msg
+		})
+
+		select {
+		case msg := <-done:
+			assert.Equal(t, "NEW", msg.GetData())
+		case <-time.After(2 * time.Second):
+			delayNode.mu.Lock()
+			leaked := len(delayNode.PendingMsgs)
+			delayNode.mu.Unlock()
+			t.Fatalf("message was never delivered; %d entries left in PendingMsgs", leaked)
+		}
+
+		delayNode.mu.Lock()
+		defer delayNode.mu.Unlock()
+		assert.Equal(t, 0, len(delayNode.PendingMsgs))
+		assert.Equal(t, "", delayNode.LastPendingMsgId.Load().(string))
+	})
+
+	//覆盖模式常规行为：新消息替换挂起消息，只有最新的被投递
+	t.Run("OverwriteReplacesPending", func(t *testing.T) {
+		node, err := test.CreateAndInitNode(targetNodeType, types.Configuration{
+			"delayMs":   "300",
+			"overwrite": true,
+		}, Registry)
+		assert.Nil(t, err)
+
+		delivered := make(chan string, 4)
+		test.NodeOnMsg(t, node, []test.Msg{
+			{MetaData: types.BuildMetadata(nil), MsgType: "ACTIVITY_EVENT", Data: "FIRST", AfterSleep: 50 * time.Millisecond},
+			{MetaData: types.BuildMetadata(nil), MsgType: "ACTIVITY_EVENT", Data: "SECOND"},
+		}, func(msg types.RuleMsg, relationType string, err error) {
+			assert.Nil(t, err)
+			assert.Equal(t, types.Success, relationType)
+			delivered <- msg.GetData()
+		})
+
+		select {
+		case data := <-delivered:
+			assert.Equal(t, "SECOND", data)
+		case <-time.After(2 * time.Second):
+			t.Fatal("no message was delivered")
+		}
+		select {
+		case data := <-delivered:
+			t.Fatalf("unexpected second delivery: %s", data)
+		case <-time.After(600 * time.Millisecond):
+		}
+	})
 }
