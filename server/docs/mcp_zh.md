@@ -93,10 +93,17 @@ API Key 在配置文件的 `[users]` 部分配置：
 
 ```ini
 [users]
-admin = admin,2af255ea5618467d914c67a8beeca31d
+admin = admin,
 ```
 
-其中 `2af255ea5618467d914c67a8beeca31d` 就是该用户的 API Key。
+`apiKey` 留空时，首次启动会自动生成随机 API Key，持久化到 `<data_dir>/secrets.json`，重启不变，用户管理页可查看复制（不会写入日志）；也可以显式配置私有 Key：
+
+```ini
+[users]
+admin = admin,your-private-key
+```
+
+不要使用任何出现在文档或示例中的 Key——它们等同公开。
 
 ## MCP 分组配置
 

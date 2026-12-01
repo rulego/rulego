@@ -2,10 +2,29 @@ package app
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/rulego/rulego/server/config"
 )
+
+// 安全默认值解析失败（secrets.json 不可读/写）时 Init 必须中止启动，而非带空 JWT secret 降级运行。
+func TestInitFailsWhenSecretsUnresolvable(t *testing.T) {
+	dataDir := t.TempDir()
+	// 把 secrets.json 造成目录，强制读/写失败
+	if err := os.MkdirAll(filepath.Join(dataDir, "secrets.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.DataDir = dataDir
+	cfg.Server = "127.0.0.1:0"
+
+	application := New(WithConfig(&cfg))
+	if err := application.Init(); err == nil {
+		t.Fatal("Init should fail when security defaults cannot be resolved")
+	}
+}
 
 func TestNewApp(t *testing.T) {
 	app := New()
@@ -64,11 +83,11 @@ type testModule struct {
 	priority int
 }
 
-func (m *testModule) Name() string                    { return m.name }
-func (m *testModule) Priority() int                   { return m.priority }
-func (m *testModule) Init(ctx *ModuleContext) error    { return nil }
-func (m *testModule) Start(_ context.Context) error   { return nil }
-func (m *testModule) Stop(_ context.Context) error    { return nil }
+func (m *testModule) Name() string                  { return m.name }
+func (m *testModule) Priority() int                 { return m.priority }
+func (m *testModule) Init(ctx *ModuleContext) error { return nil }
+func (m *testModule) Start(_ context.Context) error { return nil }
+func (m *testModule) Stop(_ context.Context) error  { return nil }
 
 func TestAppInitWithDefaultConfig(t *testing.T) {
 	app := New(WithModules(&testModule{name: "test", priority: 10}))

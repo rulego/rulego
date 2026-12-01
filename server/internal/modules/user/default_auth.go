@@ -122,6 +122,10 @@ type ruleGoClaim struct {
 }
 
 func parseToken(cfg *config.Config, authorization string) (*ruleGoClaim, error) {
+	// 防御：空密钥会让任意 token 验签通过（HS256 空 key 仍可签名），必须拒绝
+	if cfg == nil || cfg.JwtSecretKey == "" {
+		return nil, errors.New("jwt secret is not configured")
+	}
 	if len(authorization) <= 7 {
 		return nil, errors.New("illegal token")
 	}

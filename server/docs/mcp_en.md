@@ -93,10 +93,17 @@ API Keys are configured in the `[users]` section of the configuration file:
 
 ```ini
 [users]
-admin = admin,2af255ea5618467d914c67a8beeca31d
+admin = admin,
 ```
 
-The value `2af255ea5618467d914c67a8beeca31d` is the API Key for that user.
+When the apiKey is left empty, a random one is generated at first start, persisted to `<data_dir>/secrets.json` and shown on the users page (it is never logged); the value survives restarts. You can also set an explicit private key:
+
+```ini
+[users]
+admin = admin,your-private-key
+```
+
+Never reuse a key published in docs or examples — it is effectively public.
 
 ## MCP Group Configuration
 

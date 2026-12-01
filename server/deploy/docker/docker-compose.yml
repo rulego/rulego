@@ -11,8 +11,8 @@ services:
     volumes:
       - ./data:/app/data
     environment:
-      # JWT 签名密钥，生产环境务必换成随机长字符串
-      JWT_SECRET_KEY: "please-change-me-in-production"
+      # jwt_secret_key / [users] apiKey 留空时首启自动生成随机值，持久化到 ./data/secrets.json
+      # （重启不变）。要显式指定：RULEGO_JWT_SECRET_KEY / RULEGO_USERS 或改挂载的 config.conf。
       # 常用配置可用 RULEGO_* 环境变量覆盖 config.conf（规则：RULEGO_ + 键名大写），例如：
       # RULEGO_SERVER: ":9090"
       # RULEGO_REQUIRE_AUTH: "true"

@@ -194,8 +194,12 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.JwtExpireTime <= 0 {
 		t.Error("JwtExpireTime should be positive")
 	}
-	if cfg.JwtSecretKey == "" {
-		t.Error("JwtSecretKey should not be empty")
+	// 默认值不允许携带可用凭证：JWT secret 留空（启动时生成）、admin key 槽位留空
+	if cfg.JwtSecretKey != "" {
+		t.Errorf("JwtSecretKey = %q, want empty (no usable default may ship)", cfg.JwtSecretKey)
+	}
+	if v := cfg.Users["admin"]; v != "admin," {
+		t.Errorf(`Users["admin"] = %q, want "admin," (empty api key slot)`, v)
 	}
 	if cfg.ReadTimeout <= 0 {
 		t.Error("ReadTimeout should be positive")

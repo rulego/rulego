@@ -1,6 +1,7 @@
 package endpoint
 
 import (
+	"net/http"
 	"sync"
 
 	endpointApi "github.com/rulego/rulego/api/types/endpoint"
@@ -15,7 +16,10 @@ import (
 func (s *Server) NewWebsocketEndpoint(restEp endpointApi.HttpEndpoint) (endpoint.Endpoint, error) {
 	wsCfg := websocketEndpoint.Config{}
 	wsCfg.Server = "ref://" + restEp.Id()
-	wsCfg.AllowCors = s.config.AllowCors
+	// 引擎 checkOrigin 只有布尔语义，带不了 cors_origins 白名单，且 Start 会重写
+	// Upgrader.CheckOrigin；升级层保持放行，来源门禁拦在 EventConnect
+	// （升级后、任何广播前触发，未放行来源收不到数据）。
+	wsCfg.AllowCors = true
 	wsEp, err := endpoint.Registry.New(
 		websocketEndpoint.Type,
 		s.systemRulegoCfg,
@@ -32,6 +36,10 @@ func (s *Server) NewWebsocketEndpoint(restEp endpointApi.HttpEndpoint) (endpoint
 		switch eventName {
 		case endpointApi.EventConnect:
 			exchange := params[0].(*endpointApi.Exchange)
+			if !s.wsOriginAllowed(exchange) {
+				closeWsConnection(exchange)
+				return
+			}
 			chainId := exchange.In.GetParam(constants.KeyChainId)
 			clientId := exchange.In.GetParam(constants.KeyClientId)
 
@@ -98,6 +106,17 @@ func (s *Server) NewWebsocketEndpoint(restEp endpointApi.HttpEndpoint) (endpoint
 		}).End())
 
 	return wsEp, nil
+}
+
+// wsOriginAllowed 调试 WS 连接来源门禁，与 REST 管理面同一策略（同源/cors_origins）。
+// WS 升级不走 REST 拦截器，只能拦在 connect 事件里。
+func (s *Server) wsOriginAllowed(exchange *endpointApi.Exchange) bool {
+	reqMsg, ok := exchange.In.(interface{ Request() *http.Request })
+	if !ok || reqMsg.Request() == nil {
+		return true
+	}
+	req := reqMsg.Request()
+	return s.originAllowed(req.Header.Get("Origin"), req.Host)
 }
 
 // closeWsConnection 关闭 websocket 连接（鉴权失败等拒绝场景）。用结构化接口

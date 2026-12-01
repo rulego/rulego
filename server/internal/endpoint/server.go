@@ -172,6 +172,12 @@ func (s *Server) initRestEndpoint(ep endpointApi.HttpEndpoint) (endpointApi.Http
 		return true
 	})
 
+	// 管理面跨源校验：注册在引擎 corsInterceptor 之后，同源/cors_origins 白名单放行，
+	// 其余清除 CORS 头并 403；业务链路由不受影响
+	ep.AddInterceptors(s.corsOriginInterceptor())
+	// 预检：管理路径按白名单校验，替换引擎全放行的 corsGlobalOptions
+	ep.GlobalOPTIONS(s.corsOptionsHandler())
+
 	// 健康检查
 	ep.GET(endpoint.NewRouter().From(s.basePath() + constants.PathHealth).Process(func(router endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		exchange.Out.SetBody([]byte("OK"))

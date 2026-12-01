@@ -116,6 +116,10 @@ type Config struct {
 	ShareHttpServer bool `ini:"share_http_server"`
 	// AllowCors 是否允许跨域，默认 true（向后兼容）
 	AllowCors bool `ini:"allow_cors"`
+	// CorsOrigins 管理 API 与 MCP 端点的跨源白名单（逗号分隔，如 https://editor.example.com）。
+	// 同源请求恒放行；留空 = 不允许任何跨源浏览器访问；`*` 显式恢复旧的全放行行为（不建议）。
+	// 业务链路由不受此配置影响。
+	CorsOrigins string `ini:"cors_origins"`
 	// LoginMaxAttempts 每个 IP 在 LoginWindowSeconds 窗口期内允许的登录尝试次数，超过返回 429。
 	// 0 表示使用默认值（10）；负数表示关闭登录限流。
 	// 反向代理/NAT 场景多个用户共享同一出口 IP 时可调大或置负关闭。
@@ -210,7 +214,8 @@ func (c *Config) InitUserMap() {
 		c.ApiKeyUserNameMap = types.Properties{}
 		for username, passwordAndApiKey := range c.Users {
 			params := strings.Split(passwordAndApiKey, ",")
-			if len(params) > 1 {
+			// 空 key 不进映射：否则 "admin," 会把空串认证成 admin
+			if len(params) > 1 && strings.TrimSpace(params[1]) != "" {
 				c.ApiKeyUserNameMap[strings.TrimSpace(params[1])] = strings.TrimSpace(username)
 			}
 		}
@@ -255,6 +260,21 @@ func (c *Config) GetApiKeyByUsername(username string) string {
 	return ""
 }
 
+// CorsOriginList 解析 cors_origins 逗号分隔白名单，去空白去空项。
+func (c *Config) CorsOriginList() []string {
+	if c.CorsOrigins == "" {
+		return nil
+	}
+	parts := strings.Split(c.CorsOrigins, ",")
+	list := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			list = append(list, v)
+		}
+	}
+	return list
+}
+
 // DefaultConfig 返回默认配置
 func DefaultConfig() Config {
 	cfg := Config{
@@ -274,27 +294,29 @@ func DefaultConfig() Config {
 		MsgMaxHops:                10000,
 		WorkerPoolMaxWorkers:      5000,
 		ResourceMapping:           "/editor/*filepath=./editor,/images/*filepath=./editor/images",
-		JwtSecretKey:              "r6G7qZ8xk9P0y1Q2w3E4r5T6y7U8i9O0pL7z8x9CvBnM3k2l1",
-		JwtExpireTime:             43200000,
-		JwtIssuer:                 "rulego.cc",
-		ShareHttpServer:           false,
-		AllowCors:                 true,
-		LoginMaxAttempts:          10,
-		LoginWindowSeconds:        60,
-		ChatMaxRequests:           60,
-		ChatWindowSeconds:         60,
-		ReadTimeout:               30,
-		WriteTimeout:              300,
-		MaxBodySize:               10,
-		LogLevel:                  "info",
-		LogMaxSize:                100,
-		LogMaxBackups:             30,
-		LogMaxAge:                 7,
-		AuditEnable:               true,
-		AuditRetentionDays:        90,
-		AuditMaxSizeMB:            200,
+		// 无可用默认值：留空由 ResolveSecurityDefaults 启动时生成并持久化（公开常量等同泄露）
+		JwtSecretKey:       "",
+		JwtExpireTime:      43200000,
+		JwtIssuer:          "rulego.cc",
+		ShareHttpServer:    false,
+		AllowCors:          true,
+		LoginMaxAttempts:   10,
+		LoginWindowSeconds: 60,
+		ChatMaxRequests:    60,
+		ChatWindowSeconds:  60,
+		ReadTimeout:        30,
+		WriteTimeout:       300,
+		MaxBodySize:        10,
+		LogLevel:           "info",
+		LogMaxSize:         100,
+		LogMaxBackups:      30,
+		LogMaxAge:          7,
+		AuditEnable:        true,
+		AuditRetentionDays: 90,
+		AuditMaxSizeMB:     200,
 		Users: types.Properties{
-			"admin": "admin,2af255ea5618467d914c67a8beeca31d",
+			// key 槽位留空：ResolveSecurityDefaults 首启生成随机 key 并持久化（公开固定 key 等同泄露）
+			"admin": "admin,",
 		},
 		Pprof: PprofConfig{
 			Enable: false,

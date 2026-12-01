@@ -10,8 +10,16 @@ import (
 	"github.com/rulego/rulego/server/model"
 )
 
-func TestDefaultAuthenticator_APIKey(t *testing.T) {
+// testConfig 返回带显式测试密钥的配置。DefaultConfig 的 JWT secret 默认为空
+// （启动时由 ResolveSecurityDefaults 生成），单测直接给固定值。
+func testConfig() config.Config {
 	cfg := config.DefaultConfig()
+	cfg.JwtSecretKey = "unit-test-secret"
+	return cfg
+}
+
+func TestDefaultAuthenticator_APIKey(t *testing.T) {
+	cfg := testConfig()
 	cfg.Users["testuser"] = "testpass,my-api-key"
 	cfg.InitUserMap()
 
@@ -41,7 +49,7 @@ func TestDefaultAuthenticator_APIKey(t *testing.T) {
 }
 
 func TestDefaultAuthenticator_JWT(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.InitUserMap()
 
 	auth := NewDefaultAuthenticator(&cfg, nil)
@@ -91,7 +99,7 @@ func TestDefaultAuthenticator_JWT(t *testing.T) {
 }
 
 func TestDefaultAuthenticator_Priority(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Users["apikeyuser"] = "pass,my-key"
 	cfg.InitUserMap()
 
@@ -115,14 +123,14 @@ type stubUserState struct {
 	roles    map[string][]string
 }
 
-func (s *stubUserState) RolesOf(username string) []string        { return s.roles[username] }
+func (s *stubUserState) RolesOf(username string) []string         { return s.roles[username] }
 func (s *stubUserState) GetUsernameByApiKey(apikey string) string { return s.apiKeys[apikey] }
 func (s *stubUserState) IsDisabled(username string) bool          { return s.disabled[username] }
 
 // 停用账号后，config.conf 里的静态 API Key 仍能被 cfg 回退命中。
 // 认证器必须查停用状态，否则停用对内置账号的 Key 形同虚设。
 func TestDefaultAuthenticator_DisabledUser_ConfigApiKeyFallback(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Users["builtuser"] = "pass,built-key"
 	cfg.InitUserMap()
 
@@ -139,7 +147,7 @@ func TestDefaultAuthenticator_DisabledUser_ConfigApiKeyFallback(t *testing.T) {
 
 // 停用账号后旧 JWT 在过期前不应继续有效
 func TestDefaultAuthenticator_DisabledUser_JWT(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.InitUserMap()
 
 	stub := &stubUserState{disabled: map[string]bool{"jwtuser": true}}
@@ -165,7 +173,7 @@ func TestDefaultAuthenticator_DisabledUser_JWT(t *testing.T) {
 // 已删除账号（RolesOf 返回空且未停用）的存量 JWT 必须拒绝认证，
 // 不能落回宽泛的 admin 回退反被提权
 func TestDefaultAuthenticator_DeletedUser_JWT(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.InitUserMap()
 
 	stub := &stubUserState{disabled: map[string]bool{}, roles: map[string][]string{}}
@@ -190,7 +198,7 @@ func TestDefaultAuthenticator_DeletedUser_JWT(t *testing.T) {
 
 // 未停用账号两条路径都要正常放行，停用检查不能误伤
 func TestDefaultAuthenticator_EnabledUser_StillPasses(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Users["builtuser"] = "pass,built-key"
 	cfg.InitUserMap()
 
@@ -379,7 +387,7 @@ func TestAuthorizerInterface(t *testing.T) {
 
 // 同密钥签发的非 HS256 token 应被拒绝。
 func TestParseToken_RejectsNonHS256(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.InitUserMap()
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS512, ruleGoClaim{

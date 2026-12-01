@@ -18,6 +18,7 @@ type testMessage struct {
 	statusCode int
 	headers    textproto.MIMEHeader
 	err        error
+	request    *http.Request
 }
 
 func newTestOutMessage() *testMessage {
@@ -34,11 +35,23 @@ func (m *testMessage) SetStatusCode(code int)        { m.statusCode = code }
 func (m *testMessage) SetBody(body []byte)           { m.body = body }
 func (m *testMessage) SetError(err error)            { m.err = err }
 func (m *testMessage) GetError() error               { return m.err }
+func (m *testMessage) Request() *http.Request        { return m.request }
 
 func newTestExchange(t *testing.T) *endpointApi.Exchange {
 	t.Helper()
 	msg := types.NewMsg(0, "TEST", types.JSON, types.NewMetadata(), "{}")
 	in := &testMessage{headers: make(textproto.MIMEHeader), msg: &msg}
+	return &endpointApi.Exchange{
+		In:  in,
+		Out: newTestOutMessage(),
+	}
+}
+
+// newTestExchangeWithRequest 构造带底层 *http.Request 的 exchange（WS 来源门禁用）
+func newTestExchangeWithRequest(t *testing.T, req *http.Request) *endpointApi.Exchange {
+	t.Helper()
+	msg := types.NewMsg(0, "TEST", types.JSON, types.NewMetadata(), "{}")
+	in := &testMessage{headers: make(textproto.MIMEHeader), msg: &msg, request: req}
 	return &endpointApi.Exchange{
 		In:  in,
 		Out: newTestOutMessage(),

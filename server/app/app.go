@@ -92,7 +92,9 @@ func (a *App) Init() error {
 		a.typesLog = srvLogger.NewFromConfig(a.config)
 	}
 
-	a.checkSecurity()
+	if err := a.checkSecurity(); err != nil {
+		return fmt.Errorf("init: %w", err)
+	}
 
 	a.registerCoreServices()
 
@@ -503,25 +505,27 @@ func (a *App) ensureDataDirs() {
 	}
 }
 
-// defaultJwtSecretKey 默认 JWT 密钥，用于安全检查
-const defaultJwtSecretKey = "r6G7qZ8xk9P0y1Q2w3E4r5T6y7U8i9O0pL7z8x9CvBnM3k2l1"
-
 // defaultAdminPassword 默认管理员密码
 const defaultAdminPassword = "admin"
 
-// checkSecurity 检查安全相关配置，对不安全的默认值打印告警
-func (a *App) checkSecurity() {
-	if a.config != nil && a.config.JwtSecretKey == defaultJwtSecretKey {
-		a.typesLog.Warnf("[security] WARNING: using default JWT secret key, please change it in config for production use")
+// checkSecurity 解析安全默认值（生成/轮换 JWT secret 与内置账号 apiKey）并告警不安全默认值。
+// 解析失败返回错误由 Init 中止启动，避免带空 JWT secret 降级运行。
+func (a *App) checkSecurity() error {
+	if a.config == nil {
+		return nil
 	}
-	if a.config != nil {
-		for username, passwordAndApiKey := range a.config.Users {
-			parts := splitPasswordAndApiKey(passwordAndApiKey)
-			if parts[0] == defaultAdminPassword {
-				a.typesLog.Warnf("[security] WARNING: user %q has default password, please change it for production use", username)
-			}
+	if err := a.config.ResolveSecurityDefaults(func(format string, args ...interface{}) {
+		a.typesLog.Warnf(format, args...)
+	}); err != nil {
+		return fmt.Errorf("resolve security defaults: %w", err)
+	}
+	for username, passwordAndApiKey := range a.config.Users {
+		parts := splitPasswordAndApiKey(passwordAndApiKey)
+		if parts[0] == defaultAdminPassword {
+			a.typesLog.Warnf("[security] WARNING: user %q has default password, please change it for production use", username)
 		}
 	}
+	return nil
 }
 
 // splitPasswordAndApiKey 分割 "password,apiKey" 格式
