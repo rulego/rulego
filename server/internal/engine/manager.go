@@ -695,6 +695,7 @@ func (ue *UserEngine) initRuleConfig() {
 		if err != nil {
 			errStr = err.Error()
 		}
+		source, instanceKey := runlog.DebugSourceOf(chainId)
 		logData := map[string]interface{}{
 			"chainId":      chainId,
 			"flowType":     flowType,
@@ -704,6 +705,8 @@ func (ue *UserEngine) initRuleConfig() {
 			"msg":          msg,
 			"msgId":        msg.Id,
 			"ts":           time.Now().UnixMilli(),
+			"source":       source,
+			"instanceKey":  instanceKey,
 		}
 		// 存到内存，供 REST API 查询（双击节点时使用）
 		runlog.DefaultDebugDataStore.Add(ue.username, chainId, nodeId, logData)
@@ -712,6 +715,11 @@ func (ue *UserEngine) initRuleConfig() {
 		// 子规则链调试日志同步推送到调试发起的根链路，使主链路控制台可见
 		if root := msg.Metadata.GetValue(constants.ParamRootChainId); root != "" && root != chainId {
 			runlog.SendDebugDataToClients(ue.username, root, logData)
+			// 试跑（一次性引擎，id=try-*）日志同时写入基础链桶并标 source=try：
+			// 一次性 id 无法回查，写入基础桶后双击节点的聚合查询能看到试跑历史
+			if source == runlog.DebugSourceTry {
+				runlog.DefaultDebugDataStore.Add(ue.username, root, nodeId, logData)
+			}
 		}
 	}
 

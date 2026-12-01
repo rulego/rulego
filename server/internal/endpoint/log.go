@@ -110,6 +110,8 @@ func (s *Server) registerLogRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// GET /logs/debug - 获取节点调试日志（从内存存储读取）
+	// scope=all：聚合基础链桶 + 全部实例桶（base@键），响应带 sources 来源清单；
+	// 缺省只查指定链桶（旧行为）。source/instanceKey 可按来源过滤（配合 scope=all）
 	ep.GET(endpoint.NewRouter().From(base + "/logs/debug").Process(s.authWithPermission("log", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		msg := exchange.In.GetMsg()
 		chainId := msg.Metadata.GetValue(constants.KeyChainId)
@@ -120,9 +122,39 @@ func (s *Server) registerLogRoutes(ep endpointApi.HttpEndpoint) {
 		nodeId := msg.Metadata.GetValue(constants.KeyNodeId)
 		page := intParam(msg, constants.KeyPage, 1)
 		size := intParam(msg, constants.KeySize, 20)
+		scope := msg.Metadata.GetValue("scope")
+		source := msg.Metadata.GetValue("source")
+		instanceKey := msg.Metadata.GetValue("instanceKey")
+
+		if scope == "all" {
+			names := s.instanceNames(metadataUsername(exchange), chainId, exchange)
+			result := runlog.DefaultDebugDataStore.GetPageAggregated(metadataUsername(exchange), chainId, nodeId, page, size, source, instanceKey, names)
+			writeJSON(exchange, result)
+			return true
+		}
 
 		result := runlog.DefaultDebugDataStore.GetPage(metadataUsername(exchange), chainId, nodeId, page, size)
 		writeJSON(exchange, result)
 		return true
 	}).End())
+}
+
+// instanceNames 实例键→名称映射（聚合查询的来源标签用）。查询失败静默降级为空，
+// 前端回退显示键名
+func (s *Server) instanceNames(username, chainId string, exchange *endpointApi.Exchange) map[string]string {
+	names := make(map[string]string)
+	instSvc, ok := getService[services.InstanceService](s, exchange, services.KeyRuleInstanceService)
+	if !ok {
+		return names
+	}
+	result, err := instSvc.ListInstancesPaged(username, chainId, 1, 0, "")
+	if err != nil {
+		return names
+	}
+	for _, st := range result.Items {
+		if st.Name != "" {
+			names[st.Key] = st.Name
+		}
+	}
+	return names
 }
