@@ -8,6 +8,7 @@ import (
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/utils/dsl"
+	"github.com/rulego/rulego/utils/str"
 )
 
 // 规则链多实例：一条链（定义）按不同参数部署成多份独立运行的实例。
@@ -32,6 +33,25 @@ type ChainInstanceStatus struct {
 	InstanceOf string `json:"instanceOf"`
 	// Running 是否在引擎池里运行。链整体下线或部署失败时，Enabled 为 true 而 Running 为 false
 	Running bool `json:"running"`
+}
+
+// MaxInstancePageSize 实例列表分页的单页上限
+const MaxInstancePageSize = 200
+
+// InstanceListResult 实例列表查询结果：分页信息与全量口径的运行统计
+type InstanceListResult struct {
+	// Items 当前页的实例（含运行状态）；未分页时为全部
+	Items []ChainInstanceStatus `json:"items"`
+	// Page 当前页码，从 1 计
+	Page int `json:"page"`
+	// Size 每页数量；0 表示未分页（Items 为全部）
+	Size int `json:"size"`
+	// Total keywords 过滤后的实例总数，分页以它为准
+	Total int `json:"total"`
+	// RunningTotal 运行中的实例数（全量口径，不受 keywords 与分页影响）
+	RunningTotal int `json:"runningTotal"`
+	// StoppedTotal 未运行的实例数（全量口径）
+	StoppedTotal int `json:"stoppedTotal"`
 }
 
 // InstanceMeta 实例摘要（链列表用）
@@ -149,11 +169,13 @@ func ExpandInstanceDSL(chainDef []byte, inst ChainInstance, instanceId string) (
 	return json.Marshal(def)
 }
 
-// ValidateInstances 校验实例列表：键合法且唯一、声明为必填的变量非空。
-// 必填声明在 additionalInfo.params.required。
+// ValidateInstances 校验实例列表：键合法且唯一、声明为必填的变量有值。
+// 必填声明在 additionalInfo.params.required；实例没给值时沿用链 configuration.vars
+// 的默认值（与引擎 bindInstanceDef 的缺省合并语义一致），两者都空才算缺。
 func ValidateInstances(def *types.RuleChain, instances []ChainInstance) error {
 	seen := make(map[string]bool, len(instances))
 	required := requiredParamNames(def)
+	defaults := chainDefaultVars(def)
 	for _, inst := range instances {
 		if !IsValidInstanceKey(inst.Key) {
 			return fmt.Errorf("instance key invalid: %q", inst.Key)
@@ -163,12 +185,20 @@ func ValidateInstances(def *types.RuleChain, instances []ChainInstance) error {
 		}
 		seen[inst.Key] = true
 		for _, name := range required {
-			if strings.TrimSpace(inst.Vars[name]) == "" {
+			if strings.TrimSpace(inst.Vars[name]) == "" && strings.TrimSpace(defaults[name]) == "" {
 				return fmt.Errorf("instance %s missing required var: %s", inst.Key, name)
 			}
 		}
 	}
 	return nil
+}
+
+// chainDefaultVars 链 configuration.vars 里的默认值
+func chainDefaultVars(def *types.RuleChain) map[string]string {
+	if def == nil || def.RuleChain.Configuration == nil {
+		return nil
+	}
+	return str.ToStringMapString(def.RuleChain.Configuration[types.Vars])
 }
 
 // requiredParamNames 读 additionalInfo.params.required

@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/rulego/rulego/api/types"
@@ -13,17 +14,17 @@ import (
 // 改写而指向其他链的不动、参数同名覆盖缺省沿用；实例数组与下线标记不带入
 func TestExpandInstanceDSL(t *testing.T) {
 	chainDef := `{
-  "ruleChain": {"id": "tpl", "name": "tpl", "disabled": true,
-    "configuration": {"vars": {"limit": "5", "from": "0"}},
-    "additionalInfo": {"instances": [{"key": "g1", "enabled": true}]}},
-  "metadata": {
-    "endpoints": [{"id": "e1", "type": "endpoint/schedule", "configuration": {}, "routers": [
-      {"from": {"path": "*/5 * * * * *"}, "to": {"path": "chain:tpl:n1"}},
-      {"from": {"path": "*/7 * * * * *"}, "to": {"path": "chain:other:n1"}}
-    ]}],
-    "nodes": [{"id": "n1", "type": "log", "name": "l"}]
-  }
-}`
+	  "ruleChain": {"id": "tpl", "name": "tpl", "disabled": true,
+	    "configuration": {"vars": {"limit": "5", "from": "0"}},
+	    "additionalInfo": {"instances": [{"key": "g1", "enabled": true}]}},
+	  "metadata": {
+	    "endpoints": [{"id": "e1", "type": "endpoint/schedule", "configuration": {}, "routers": [
+	      {"from": {"path": "*/5 * * * * *"}, "to": {"path": "chain:tpl:n1"}},
+	      {"from": {"path": "*/7 * * * * *"}, "to": {"path": "chain:other:n1"}}
+	    ]}],
+	    "nodes": [{"id": "n1", "type": "log", "name": "l"}]
+	  }
+	}`
 	out, err := ExpandInstanceDSL([]byte(chainDef), ChainInstance{Key: "g1", Vars: map[string]string{"limit": "100"}}, "tpl@g1")
 	if err != nil {
 		t.Fatal(err)
@@ -45,5 +46,40 @@ func TestExpandInstanceDSL(t *testing.T) {
 	}
 	if _, ok := def.RuleChain.AdditionalInfo[constants.KeyInstances]; ok {
 		t.Error("instance list must not be carried into the expanded DSL")
+	}
+}
+
+// 必填变量没值但链有默认值时实例合法（引擎缺省沿用链默认值），两边都空才拒绝
+func TestValidateInstancesRequiredVarFallsBackToChainDefault(t *testing.T) {
+	def := &types.RuleChain{
+		RuleChain: types.RuleChainBaseInfo{
+			Configuration: types.Configuration{
+				types.Vars: map[string]interface{}{"from": "1"},
+			},
+			AdditionalInfo: map[string]interface{}{
+				constants.KeyParams: map[string]interface{}{"required": []string{"from", "to"}},
+			},
+		},
+	}
+	cases := []struct {
+		name    string
+		vars    map[string]string
+		wantErr bool
+	}{
+		{name: "instance provides all values", vars: map[string]string{"from": "2", "to": "9"}},
+		{name: "instance omits var with chain default", vars: map[string]string{"to": "9"}},
+		{name: "both default and instance empty", vars: map[string]string{}, wantErr: true},
+	}
+	for _, c := range cases {
+		err := ValidateInstances(def, []ChainInstance{{Key: "g1", Vars: c.vars}})
+		if c.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "missing required var") {
+				t.Errorf("%s: err = %v, want missing required var", c.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", c.name, err)
+		}
 	}
 }

@@ -8,14 +8,20 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rulego/rulego/api/types"
+	endpointapi "github.com/rulego/rulego/api/types/endpoint"
+	rulegoendpoint "github.com/rulego/rulego/endpoint"
+	"github.com/rulego/rulego/endpoint/impl"
+	rulegoengine "github.com/rulego/rulego/engine"
 	"github.com/rulego/rulego/server/app"
 	"github.com/rulego/rulego/server/config"
 	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/server/internal/modules/runlog"
 	"github.com/rulego/rulego/server/internal/store/filestore"
+	"github.com/rulego/rulego/server/model"
 	"github.com/rulego/rulego/server/services"
 	"github.com/rulego/rulego/server/store"
 )
@@ -419,6 +425,41 @@ func TestRuleModule_SaveAndLoad_RejectsBadDSLWithoutPollutingStore(t *testing.T)
 	}
 	if !strings.Contains(string(def), `"Good"`) {
 		t.Errorf("store should keep previous good chain, got: %s", def)
+	}
+}
+
+// disabled DSL 的 SaveAndLoad 必须成功：市场安装、新建不上线存的都是 disabled 链，
+// 落库前的构建校验不能把「不上线」当成构建错误拦下。校验副本归一 disabled，落库保持原样
+func TestRuleModule_SaveAndLoad_DisabledChainStores(t *testing.T) {
+	m, _ := setupRuleModule(t)
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	chainDef := `{
+		"ruleChain": {"id": "disabled-store", "name": "Disabled Store", "disabled": true},
+		"metadata": {"nodes": [{"id": "n1", "type": "jsFilter", "name": "n1"}], "connections": []}
+	}`
+	if err := m.SaveAndLoad("admin", "disabled-store", []byte(chainDef)); err != nil {
+		t.Fatalf("SaveAndLoad disabled chain: %v", err)
+	}
+
+	def, err := m.Get("admin", "disabled-store")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	var saved types.RuleChain
+	if err := json.Unmarshal(def, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if !saved.RuleChain.Disabled {
+		t.Error("disabled flag should persist unchanged")
+	}
+	if _, inPool := m.GetEngine("admin", "disabled-store"); inPool {
+		t.Error("disabled chain must not enter the engine pool on save")
+	}
+	if err := m.Deploy("admin", "disabled-store"); err != nil {
+		t.Fatalf("Deploy after save: %v", err)
 	}
 }
 
@@ -929,4 +970,145 @@ func TestRuleModule_ConcurrentOps_ConsistentState(t *testing.T) {
 		t.Error("deleted chain still running in pool (ghost engine)")
 	}
 	_ = total
+}
+
+// probeEndpoint 记录 Start 次数的测试端点：构建过程若启动端点，计数就会增加
+type probeEndpoint struct {
+	impl.BaseEndpoint
+}
+
+var (
+	probeEndpointStarts int32
+	probeEndpointOnce   sync.Once
+)
+
+func (e *probeEndpoint) Type() string                              { return "endpoint/counting-probe" }
+func (e *probeEndpoint) New() types.Node                           { return &probeEndpoint{} }
+func (e *probeEndpoint) Id() string                                { return "counting-probe" }
+func (e *probeEndpoint) Destroy()                                  {}
+func (e *probeEndpoint) Start() error                              { atomic.AddInt32(&probeEndpointStarts, 1); return nil }
+func (e *probeEndpoint) RemoveRouter(string, ...interface{}) error { return nil }
+func (e *probeEndpoint) AddRouter(endpointapi.Router, ...interface{}) (string, error) {
+	return "", nil
+}
+
+func (e *probeEndpoint) Init(ruleConfig types.Config, _ types.Configuration) error {
+	e.Logger = ruleConfig.Logger
+	return nil
+}
+
+func registerProbeEndpoint() {
+	probeEndpointOnce.Do(func() { _ = rulegoendpoint.Registry.Register(&probeEndpoint{}) })
+}
+
+// probeEndpointDsl 带计数端点的链；withNode 时附一个节点，供试跑验证链路执行
+func probeEndpointDsl(chainId, endpointId string, withNode bool) []byte {
+	nodes := "[]"
+	if withNode {
+		nodes = `[{"id": "n1", "type": "jsTransform", "name": "transform",
+			"configuration": {"jsScript": "metadata.tryRan='true'; return {'msg':msg,'metadata':metadata,'msgType':msgType};"}}]`
+	}
+	return []byte(fmt.Sprintf(`{
+		"ruleChain": {"id": %q, "name": "probe", "root": true},
+		"metadata": {
+			"nodes": %s,
+			"connections": [],
+			"endpoints": [{"id": %q, "type": "endpoint/counting-probe"}]
+		}
+	}`, chainId, nodes, endpointId))
+}
+
+// 校验构建不得启动端点：关闭端点后，计数端点一次都不会 Start
+func TestValidateChainBuild_DoesNotStartEndpoints(t *testing.T) {
+	registerProbeEndpoint()
+	def := probeEndpointDsl("validate-ep-chain", "validate-ep", false)
+	cfg := rulegoengine.NewConfig()
+
+	// 对照：端点启用时构建会启动端点
+	control, err := rulegoengine.NewRuleEngine("validate-ep-control", def, types.WithConfig(cfg))
+	if err != nil {
+		t.Fatalf("control build: %v", err)
+	}
+	control.Stop(context.Background())
+	if got := atomic.LoadInt32(&probeEndpointStarts); got != 1 {
+		t.Fatalf("control build start count = %d, want 1", got)
+	}
+	atomic.StoreInt32(&probeEndpointStarts, 0)
+
+	if err := validateChainBuild(def, cfg); err != nil {
+		t.Fatalf("validateChainBuild: %v", err)
+	}
+	if err := validateInstanceBuild(def, model.ChainInstance{Key: "g1"}, cfg); err != nil {
+		t.Fatalf("validateInstanceBuild: %v", err)
+	}
+	if got := atomic.LoadInt32(&probeEndpointStarts); got != 0 {
+		t.Errorf("validation started endpoints %d times, want 0", got)
+	}
+}
+
+// 试跑不得启动端点：链路照常执行，计数端点不被 Start
+func TestTryRun_DoesNotStartEndpoints(t *testing.T) {
+	m := startModule(t)
+	registerProbeEndpoint()
+	ue, err := m.getUserEngine("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 直接落存储但不部署：避免保存路径启动端点，试跑是唯一构建点
+	def := probeEndpointDsl("try-ep-chain", "try-ep", true)
+	if err := ue.RuleStore().Save("admin", "try-ep-chain", def); err != nil {
+		t.Fatalf("RuleStore.Save: %v", err)
+	}
+	atomic.StoreInt32(&probeEndpointStarts, 0)
+
+	msg := types.NewMsg(0, "TEST", types.JSON, types.NewMetadata(), "{}")
+	out, err := m.TryRun("admin", "try-ep-chain", nil, msg)
+	if err != nil {
+		t.Fatalf("TryRun: %v", err)
+	}
+	if out.Metadata.GetValue("tryRan") != "true" {
+		t.Errorf("chain did not run: %+v", out.Metadata)
+	}
+	if got := atomic.LoadInt32(&probeEndpointStarts); got != 0 {
+		t.Errorf("TryRun started endpoints %d times, want 0", got)
+	}
+}
+
+// 新建链接受提交的实例，但实例运行 id 已被别的链占用时必须拒绝；已有链沿用存储实例不检查
+func TestSaveAndLoad_NewChainRejectsInstanceIdConflict(t *testing.T) {
+	m := startModule(t)
+	plain := func(id string) []byte {
+		return []byte(fmt.Sprintf(`{"ruleChain": {"id": %q, "name": %q}, "metadata": {"nodes": [], "connections": []}}`, id, id))
+	}
+
+	// 先把目标实例运行 id 落成一条普通链
+	if err := m.SaveAndLoad("admin", "tpl@g1", plain("tpl@g1")); err != nil {
+		t.Fatalf("SaveAndLoad(tpl@g1): %v", err)
+	}
+	conflicting := `{
+		"ruleChain": {"id": "tpl", "name": "tpl", "additionalInfo": {"instances": [{"key": "g1", "enabled": true}]}},
+		"metadata": {"nodes": [], "connections": []}
+	}`
+	err := m.SaveAndLoad("admin", "tpl", []byte(conflicting))
+	if err == nil || !strings.Contains(err.Error(), "conflicts with existing rule chain") {
+		t.Errorf("new chain with occupied instance id: err = %v, want conflict", err)
+	}
+
+	// 已有链：提交的实例不作数，即使撞上同名链也不拦截
+	if err := m.SaveAndLoad("admin", "other@g1", plain("other@g1")); err != nil {
+		t.Fatalf("SaveAndLoad(other@g1): %v", err)
+	}
+	if err := m.SaveAndLoad("admin", "other", plain("other")); err != nil {
+		t.Fatalf("SaveAndLoad(other): %v", err)
+	}
+	withInstance := `{
+		"ruleChain": {"id": "other", "name": "other", "additionalInfo": {"instances": [{"key": "g1", "enabled": true}]}},
+		"metadata": {"nodes": [], "connections": []}
+	}`
+	if err := m.SaveAndLoad("admin", "other", []byte(withInstance)); err != nil {
+		t.Fatalf("existing chain must keep stored instances: %v", err)
+	}
+	if insts := storedInstances(t, m, "other"); len(insts) != 0 {
+		t.Errorf("submitted instances must not be applied to an existing chain: %+v", insts)
+	}
 }

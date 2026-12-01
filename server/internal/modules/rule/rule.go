@@ -289,6 +289,8 @@ func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
 		} else if ruleChain.RuleChain.AdditionalInfo != nil {
 			delete(ruleChain.RuleChain.AdditionalInfo, constants.KeyInstances)
 		}
+	} else if err := rejectChainConflicts(ue, username, chainId, model.ParseInstances(&ruleChain), nil); err != nil {
+		return err
 	}
 	// systemAgent 标记只由服务端管理：DefaultUsername 命名空间按磁盘目录注入
 	// （磁盘模板本身不带标记，不能依赖提交方传入）；其他命名空间一律剥离，
@@ -312,7 +314,7 @@ func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
 	}
 	// 落库前构建校验:节点未注册/Init 失败在此拦截,部署失败不再污染存储
 	// (否则坏 DSL 落库,旧链继续跑但重启加载失败)。
-	if err = validateChainBuild(b); err != nil {
+	if err = validateChainBuild(b, ue.RuleConfig()); err != nil {
 		return fmt.Errorf("validate chain: %w", err)
 	}
 	// 实例整体校验；链会上线时，每个启用的实例再按各自的参数完整构建一遍。
@@ -324,7 +326,7 @@ func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
 		if !ruleChain.RuleChain.Disabled {
 			for _, inst := range instances {
 				if inst.Enabled {
-					if err := validateInstanceBuild(b, inst); err != nil {
+					if err := validateInstanceBuild(b, inst, ue.RuleConfig()); err != nil {
 						return fmt.Errorf("validate instance %s: %w", inst.Key, err)
 					}
 				}
@@ -341,11 +343,25 @@ func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
 	return m.deployLocked(username, chainId)
 }
 
-// validateChainBuild 用不入池的独立引擎实例完整构建 DSL:节点注册与 Init
-// 错误在此暴露;校验通过即释放,无运行副作用(窗口类节点的后台 goroutine
-// 由 Stop 收敛)。
-func validateChainBuild(def []byte) error {
-	eng, err := rulegoengine.NewRuleEngine("validate-chain-build", def)
+// validateChainBuild 用不入池的独立引擎实例完整构建 DSL：节点注册与 Init。
+// 构建前关闭端点：校验只验证节点注册与 Init，不启动端点（端口/订阅/定时器）。
+// 校验副本把 disabled 归一为 false：引擎 initChain 按设计拒绝禁用链，而市场安装/
+// 新建不上线等路径存的就是 disabled DSL——校验的是图结构不是上线意图。
+// 归一仅作用于校验副本，落库内容保持原样。
+func validateChainBuild(def []byte, cfg types.Config) error {
+	cfg.EndpointEnabled = false
+	var probe types.RuleChain
+	if err := json.Unmarshal(def, &probe); err != nil {
+		return err
+	}
+	if probe.RuleChain.Disabled {
+		probe.RuleChain.Disabled = false
+		var err error
+		if def, err = json.Marshal(probe); err != nil {
+			return err
+		}
+	}
+	eng, err := rulegoengine.NewRuleEngine("validate-chain-build", def, rulego.WithConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -354,13 +370,14 @@ func validateChainBuild(def []byte) error {
 }
 
 // validateInstanceBuild 用 WithVars 把链定义和一组实例参数完整构建一遍（不入池）：
-// 引用到的变量缺值、节点未注册、Init 失败都在此暴露
-func validateInstanceBuild(chainDsl []byte, inst model.ChainInstance) error {
+// 引用到的变量缺值、节点未注册、Init 失败都在此暴露；同样关闭端点，不产生运行副作用
+func validateInstanceBuild(chainDsl []byte, inst model.ChainInstance, cfg types.Config) error {
 	def, err := model.InstanceDefinition(chainDsl)
 	if err != nil {
 		return err
 	}
-	eng, err := rulegoengine.NewRuleEngine("validate-instance-build", def, types.WithVars(inst.Vars))
+	cfg.EndpointEnabled = false
+	eng, err := rulegoengine.NewRuleEngine("validate-instance-build", def, rulego.WithConfig(cfg), types.WithVars(inst.Vars))
 	if err != nil {
 		return err
 	}

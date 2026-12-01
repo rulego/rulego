@@ -157,15 +157,8 @@ func (m *Module) updateInstances(username, chainId string, online bool, change f
 	if err := model.ValidateInstances(&def, instances); err != nil {
 		return fmt.Errorf("validate instances: %w", err)
 	}
-	// 实例运行 id 与链 id 在引擎池里是同一个命名空间，不能撞上已有的链
-	for _, inst := range instances {
-		if _, existed := model.FindInstance(before, inst.Key); existed {
-			continue
-		}
-		instanceId := model.InstanceId(chainId, inst.Key)
-		if _, err := ue.RuleStore().Get(username, instanceId); err == nil {
-			return fmt.Errorf("instance %s conflicts with existing rule chain %s", inst.Key, instanceId)
-		}
+	if err := rejectChainConflicts(ue, username, chainId, instances, before); err != nil {
+		return err
 	}
 	if online {
 		def.RuleChain.Disabled = false
@@ -184,6 +177,21 @@ func (m *Module) updateInstances(username, chainId string, online bool, change f
 			m.logger.Errorf("revert instances of %s error: %s", chainId, err.Error())
 		}
 		return instanceError(failed)
+	}
+	return nil
+}
+
+// rejectChainConflicts 实例运行 id 与链 id 在引擎池里是同一个命名空间：新增实例不能
+// 撞上已有的链。exclude 里的键是已存在的实例，不参与检查
+func rejectChainConflicts(ue services.UserEngine, username, chainId string, instances, exclude []model.ChainInstance) error {
+	for _, inst := range instances {
+		if _, existed := model.FindInstance(exclude, inst.Key); existed {
+			continue
+		}
+		instanceId := model.InstanceId(chainId, inst.Key)
+		if _, err := ue.RuleStore().Get(username, instanceId); err == nil {
+			return fmt.Errorf("instance %s conflicts with existing rule chain %s", inst.Key, instanceId)
+		}
 	}
 	return nil
 }
@@ -305,8 +313,10 @@ func (m *Module) TryRun(username, chainId string, vars map[string]string, msg ty
 	if err != nil {
 		return msg, err
 	}
+	cfg := ue.RuleConfig()
+	cfg.EndpointEnabled = false
 	eng, err := rulegoengine.NewRuleEngine("try-"+strconv.FormatInt(time.Now().UnixNano(), 10), instanceDef,
-		rulego.WithConfig(ue.RuleConfig()), rulego.WithVars(vars))
+		rulego.WithConfig(cfg), rulego.WithVars(vars))
 	if err != nil {
 		return msg, err
 	}
