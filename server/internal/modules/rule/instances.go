@@ -25,17 +25,123 @@ import (
 
 var _ services.InstanceService = (*Module)(nil)
 
-// ListInstances 实例列表（含运行状态）
+// ListInstances 实例列表（含运行状态），按 key 排序
 func (m *Module) ListInstances(username, chainId string) ([]model.ChainInstanceStatus, error) {
-	ue, err := m.getUserEngine(username)
+	res, err := m.ListInstancesPaged(username, chainId, 1, 0, "")
 	if err != nil {
 		return nil, err
+	}
+	return res.Items, nil
+}
+
+// ListInstancesPaged 分页实例列表：按 key 数字感知排序，keywords 对键/名不区分大小写包含匹配。
+// page 从 1 计，size<=0 不分页返回全部；page 超界返回空 items。
+// runningTotal/stoppedTotal 是全量口径的运行统计，不受 keywords 与分页影响
+func (m *Module) ListInstancesPaged(username, chainId string, page, size int, keywords string) (model.InstanceListResult, error) {
+	ue, err := m.getUserEngine(username)
+	if err != nil {
+		return model.InstanceListResult{}, err
 	}
 	def, err := ue.RuleStore().GetAsRuleChain(username, chainId)
 	if err != nil {
-		return nil, err
+		return model.InstanceListResult{}, err
 	}
-	return m.instanceStatuses(ue, chainId, &def), nil
+	statuses := m.instanceStatuses(ue, chainId, &def)
+	sort.SliceStable(statuses, func(i, j int) bool {
+		return compareNatural(statuses[i].Key, statuses[j].Key) < 0
+	})
+	runningTotal, stoppedTotal := 0, 0
+	for _, s := range statuses {
+		if s.Running {
+			runningTotal++
+		} else {
+			stoppedTotal++
+		}
+	}
+	kw := strings.ToLower(strings.TrimSpace(keywords))
+	items := make([]model.ChainInstanceStatus, 0, len(statuses))
+	for _, s := range statuses {
+		if kw != "" &&
+			!strings.Contains(strings.ToLower(s.Key), kw) &&
+			!strings.Contains(strings.ToLower(s.Name), kw) {
+			continue
+		}
+		items = append(items, s)
+	}
+	if page < 1 {
+		page = 1
+	}
+	if size > model.MaxInstancePageSize {
+		size = model.MaxInstancePageSize
+	}
+	total := len(items)
+	if size > 0 {
+		start := (page - 1) * size
+		if start >= len(items) {
+			items = []model.ChainInstanceStatus{}
+		} else if end := start + size; end < len(items) {
+			items = items[start:end]
+		} else {
+			items = items[start:]
+		}
+	}
+	return model.InstanceListResult{
+		Items:        items,
+		Page:         page,
+		Size:         size,
+		Total:        total,
+		RunningTotal: runningTotal,
+		StoppedTotal: stoppedTotal,
+	}, nil
+}
+
+// compareNatural 数字感知的字符串比较，对齐前端 localeCompare numeric：
+// 数字段去前导零后按长度再按字节序比（不转数值，避免溢出），其余按字节比
+func compareNatural(a, b string) int {
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		ca, cb := a[i], b[j]
+		if isDigit(ca) && isDigit(cb) {
+			si, sj := i, j
+			for i < len(a) && isDigit(a[i]) {
+				i++
+			}
+			for j < len(b) && isDigit(b[j]) {
+				j++
+			}
+			ra := strings.TrimLeft(a[si:i], "0")
+			rb := strings.TrimLeft(b[sj:j], "0")
+			if len(ra) != len(rb) {
+				if len(ra) < len(rb) {
+					return -1
+				}
+				return 1
+			}
+			if c := strings.Compare(ra, rb); c != 0 {
+				return c
+			}
+			continue
+		}
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+		i++
+		j++
+	}
+	switch {
+	case i < len(a):
+		return 1
+	case j < len(b):
+		return -1
+	}
+	return 0
+}
+
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
 }
 
 func (m *Module) instanceStatuses(ue services.UserEngine, chainId string, def *types.RuleChain) []model.ChainInstanceStatus {
@@ -52,22 +158,54 @@ func (m *Module) instanceStatuses(ue services.UserEngine, chainId string, def *t
 	return statuses
 }
 
-// CreateInstance 新增实例。链正在单独运行时，链本身换成实例
+// onlinePolicy 实例变更是否连带改变链的上线状态
+type onlinePolicy int
+
+const (
+	// keepOnline 保持链当前的上线状态
+	keepOnline onlinePolicy = iota
+	// bringOnline 把链整体上线：链下线状态下启动实例要一并打开，重启后才能恢复
+	bringOnline
+)
+
+func onlinePolicyOf(online bool) onlinePolicy {
+	if online {
+		return bringOnline
+	}
+	return keepOnline
+}
+
+// CreateInstance 新增实例，见 CreateInstances
 func (m *Module) CreateInstance(username, chainId string, inst model.ChainInstance) error {
-	return m.updateInstances(username, chainId, inst.Enabled, func(_ *types.RuleChain, instances []model.ChainInstance) ([]model.ChainInstance, error) {
+	return m.CreateInstances(username, chainId, []model.ChainInstance{inst})
+}
+
+// CreateInstances 批量新增实例，整批生效或整批拒绝。不改变链的上线状态：链下线时
+// 新增实例也不运行，显式上线走 OperateInstance(start)。链正在单独运行时，链本身换成实例
+func (m *Module) CreateInstances(username, chainId string, instances []model.ChainInstance) error {
+	return m.updateInstances(username, chainId, keepOnline, func(_ *types.RuleChain, existing []model.ChainInstance) ([]model.ChainInstance, error) {
+		return appendInstances(existing, instances)
+	})
+}
+
+// appendInstances 把新实例接在现有实例之后：键重复整批拒绝，名称缺省用键
+func appendInstances(instances, adding []model.ChainInstance) ([]model.ChainInstance, error) {
+	for _, inst := range adding {
 		if _, ok := model.FindInstance(instances, inst.Key); ok {
 			return nil, fmt.Errorf("instance key duplicated: %s", inst.Key)
 		}
 		if inst.Name == "" {
 			inst.Name = inst.Key
 		}
-		return append(instances, inst), nil
-	})
+		instances = append(instances, inst)
+	}
+	return instances, nil
 }
 
-// UpdateInstance 更新实例（名称/参数/启停）。键不可改：改键等于删除后新建，运行 id 会变
+// UpdateInstance 更新实例（名称/参数/启停）。键不可改：改键等于删除后新建，运行 id 会变。
+// 不改变链的上线状态：链下线时把实例改成 enabled 也不运行
 func (m *Module) UpdateInstance(username, chainId, key string, inst model.ChainInstance) error {
-	return m.updateInstances(username, chainId, inst.Enabled, func(_ *types.RuleChain, instances []model.ChainInstance) ([]model.ChainInstance, error) {
+	return m.updateInstances(username, chainId, keepOnline, func(_ *types.RuleChain, instances []model.ChainInstance) ([]model.ChainInstance, error) {
 		idx := indexOfInstance(instances, key)
 		if idx < 0 {
 			return nil, fmt.Errorf("instance not found: %s", key)
@@ -83,7 +221,7 @@ func (m *Module) UpdateInstance(username, chainId, key string, inst model.ChainI
 
 // DeleteInstance 删除实例。删光后链回到没有实例的状态并保持下线，需要时按普通链部署
 func (m *Module) DeleteInstance(username, chainId, key string) error {
-	return m.updateInstances(username, chainId, false, func(def *types.RuleChain, instances []model.ChainInstance) ([]model.ChainInstance, error) {
+	return m.updateInstances(username, chainId, keepOnline, func(def *types.RuleChain, instances []model.ChainInstance) ([]model.ChainInstance, error) {
 		idx := indexOfInstance(instances, key)
 		if idx < 0 {
 			return nil, fmt.Errorf("instance not found: %s", key)
@@ -101,7 +239,7 @@ func (m *Module) OperateInstance(username, chainId, key, opType string) error {
 	if opType != "start" && opType != "stop" {
 		return fmt.Errorf("unknown operate type: %s", opType)
 	}
-	return m.updateInstances(username, chainId, opType == "start", func(_ *types.RuleChain, instances []model.ChainInstance) ([]model.ChainInstance, error) {
+	return m.updateInstances(username, chainId, onlinePolicyOf(opType == "start"), func(_ *types.RuleChain, instances []model.ChainInstance) ([]model.ChainInstance, error) {
 		idx := indexOfInstance(instances, key)
 		if idx < 0 {
 			return nil, fmt.Errorf("instance not found: %s", key)
@@ -134,11 +272,11 @@ func (m *Module) resolveInstance(username, id string) (chainId, key string, ok b
 }
 
 // updateInstances 实例变更的通用流程：读链 → change 修改实例列表 → 校验 → 写回 → 对齐运行态。
-// change 拿到链定义与实例列表的工作副本。online 为 true 时把链整体上线
-// （链下线状态下启动实例要一并打开，重启后才能恢复）。
+// change 拿到链定义与实例列表的工作副本。online 只有 OperateInstance(start) 传 bringOnline，
+// 普通增删改保持链当前的上线状态。
 // 参数变过且正在运行的实例会重建。部署或重建失败的实例回退：变更前在运行的恢复原参数
 // （旧引擎还在跑），其余保留新参数但置为停用；失败明细返回给调用方，其余实例不受影响。
-func (m *Module) updateInstances(username, chainId string, online bool, change func(def *types.RuleChain, instances []model.ChainInstance) ([]model.ChainInstance, error)) error {
+func (m *Module) updateInstances(username, chainId string, online onlinePolicy, change func(def *types.RuleChain, instances []model.ChainInstance) ([]model.ChainInstance, error)) error {
 	unlock := m.lockChainOp(username, chainId)
 	defer unlock()
 	ue, err := m.getUserEngine(username)
@@ -160,7 +298,7 @@ func (m *Module) updateInstances(username, chainId string, online bool, change f
 	if err := rejectChainConflicts(ue, username, chainId, instances, before); err != nil {
 		return err
 	}
-	if online {
+	if online == bringOnline {
 		def.RuleChain.Disabled = false
 	}
 	model.SetInstances(&def, instances)
@@ -295,7 +433,8 @@ func indexOfInstance(instances []model.ChainInstance, key string) int {
 
 // TryRun 用一组临时变量试跑一次：编译一次性引擎、跑完即弃，不进引擎池、不落库、不影响任何实例。
 // vars 同名键覆盖链默认值（引擎 WithVars 的合并语义）；msg 的 _targetNodePath/_skipTellNext
-// 与 execute 同义（_onlyNodeId 仅执行此节点）。返回链路末端的消息
+// 与 execute 同义（_onlyNodeId 仅执行此节点）。返回链路末端的消息。
+// 试跑只验证链执行，构建时关闭端点，不启动端口/订阅/定时器
 func (m *Module) TryRun(username, chainId string, vars map[string]string, msg types.RuleMsg) (types.RuleMsg, error) {
 	// 实例运行 id 不给试跑：它的取值就是实例参数，直接对 链id@键 execute 即可
 	if _, _, ok := m.resolveInstance(username, chainId); ok {

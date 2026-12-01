@@ -469,7 +469,10 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 
 	// 实例管理。实例运行 id 为 链id@键，参数内嵌链 DSL 的 additionalInfo.instances，
 	// 增删改启停都写回链文件；带实例的链本身不运行，只有实例运行。
-	// GET /rules/:id/instances - 实例列表（含运行状态）
+	// GET /rules/:id/instances - 实例列表（含运行状态）。支持 page/size/keywords：
+	// page≥1；size>0 分页（上限 model.MaxInstancePageSize），缺省或非法不分页返回全部；
+	// keywords 对键/名不区分大小写包含匹配。响应附 total（过滤后）与全量口径的
+	// runningTotal/stoppedTotal
 	ep.GET(endpoint.NewRouter().From(base + "/rules/:id/instances").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		chainId := metadataValue(exchange, constants.KeyId)
 		if !validateId(chainId) {
@@ -480,7 +483,19 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 		if !ok {
 			return false
 		}
-		items, err := instSvc.ListInstances(metadataUsername(exchange), chainId)
+		msg := exchange.In.GetMsg()
+		page := 1
+		if n, err := strconv.Atoi(msg.Metadata.GetValue(constants.KeyPage)); err == nil && n >= 1 {
+			page = n
+		}
+		size := 0
+		if n, err := strconv.Atoi(msg.Metadata.GetValue(constants.KeySize)); err == nil && n >= 1 {
+			size = n
+			if size > model.MaxInstancePageSize {
+				size = model.MaxInstancePageSize
+			}
+		}
+		result, err := instSvc.ListInstancesPaged(metadataUsername(exchange), chainId, page, size, msg.Metadata.GetValue(constants.KeyKeywords))
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				exchange.Out.SetStatusCode(http.StatusNotFound)
@@ -489,7 +504,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 			}
 			return false
 		}
-		writeJSON(exchange, map[string]interface{}{"items": items, "total": len(items)})
+		writeJSON(exchange, result)
 		return true
 	}).End())
 
@@ -646,6 +661,41 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 			exchange.Out.SetBody([]byte(out.GetData()))
 			return true
 		}).End())
+
+	// POST /rules/:id/instances-batch - 批量新增实例，body={"items":[实例...]}，
+	// 整批生效或整批拒绝。路径不放在 /instances/ 下：那一层已有 :key 参数路由
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/instances-batch").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		chainId := metadataValue(exchange, constants.KeyId)
+		if !validateId(chainId) {
+			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
+			return false
+		}
+		instSvc, ok := getService[services.InstanceService](s, exchange, services.KeyRuleInstanceService)
+		if !ok {
+			return false
+		}
+		var req struct {
+			Items []model.ChainInstance `json:"items"`
+		}
+		if err := json.Unmarshal(exchange.In.Body(), &req); err != nil {
+			writeBadRequest(exchange, err)
+			return false
+		}
+		if err := instSvc.CreateInstances(metadataUsername(exchange), chainId, req.Items); err != nil {
+			s.auditWriteError(exchange, "rule:instance", "batchCreate", "rule:"+chainId, err)
+			writeBadRequest(exchange, err)
+			return false
+		}
+		s.auditRecord(exchange, model.AuditEvent{
+			Actor:  metadataUsername(exchange),
+			Action: "rule:instance",
+			Op:     "batchCreate",
+			Target: "rule:" + chainId,
+			Result: model.AuditResultOK,
+		})
+		writeNoContent(exchange)
+		return true
+	}).End())
 
 	// POST /rules/:id/v1/chat/completions - OpenAI 兼容路由
 	// from 配置标记 streaming=true：fasthttp endpoint 据此走流式执行路径

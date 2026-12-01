@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -230,10 +231,8 @@ func TestInstanceStaleEnginesStopped(t *testing.T) {
 	m := startModule(t)
 	const chainId = "tpl"
 	saveChain(t, m, chainId, varsTestChainDsl)
-	for _, key := range []string{"1-10", "11-20"} {
-		if err := m.CreateInstance("admin", chainId, model.ChainInstance{Key: key, Enabled: true}); err != nil {
-			t.Fatalf("CreateInstance(%s): %v", key, err)
-		}
+	if err := m.CreateInstances("admin", chainId, []model.ChainInstance{{Key: "1-10", Enabled: true}, {Key: "11-20", Enabled: true}}); err != nil {
+		t.Fatalf("CreateInstances: %v", err)
 	}
 	ue, _ := m.getUserEngine("admin")
 
@@ -328,6 +327,9 @@ func TestInstanceDeployFailureReverts(t *testing.T) {
 	err := m.CreateInstance("admin", chainId, model.ChainInstance{Key: "g1", Enabled: true})
 	if err == nil || !strings.Contains(err.Error(), "topic") {
 		t.Fatalf("instance without topic should fail to deploy, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "instance g1") {
+		t.Errorf("error must name the failed instance key: %v", err)
 	}
 	if instances := storedInstances(t, m, chainId); len(instances) != 1 || instances[0].Enabled {
 		t.Errorf("failed new instance should be kept as disabled, got %+v", instances)
@@ -427,24 +429,40 @@ func TestInstanceApiAmbiguity(t *testing.T) {
 	}
 }
 
-// TestInstanceCreateConflicts 键与现有实例重复、实例运行 id 与已有链同名，都拒绝
-func TestInstanceCreateConflicts(t *testing.T) {
+// TestCreateInstances 批量新建实例：整批生效或整批拒绝（键重复、与已有链重名），
+// 不改变链的上线状态
+func TestCreateInstances(t *testing.T) {
 	m := startModule(t)
 	const chainId = "tpl"
 	saveChain(t, m, chainId, varsTestChainDsl)
 
-	inst := model.ChainInstance{Key: "1-10", Enabled: true}
-	if err := m.CreateInstance("admin", chainId, inst); err != nil {
-		t.Fatalf("CreateInstance: %v", err)
+	batch := []model.ChainInstance{
+		{Key: "1-10", Enabled: true, Vars: map[string]string{"limit": "10"}},
+		{Key: "11-20", Enabled: false},
 	}
-	if err := m.CreateInstance("admin", chainId, inst); err == nil {
-		t.Error("duplicated key should be rejected")
+	if err := m.CreateInstances("admin", chainId, batch); err != nil {
+		t.Fatalf("CreateInstances: %v", err)
 	}
+	assertInPool(t, m, "tpl@1-10", true)
+	assertInPool(t, m, "tpl@11-20", false)
+	assertInPool(t, m, chainId, false)
+	if instances := storedInstances(t, m, chainId); len(instances) != 2 || instances[1].Name != "11-20" {
+		t.Errorf("stored instances = %+v, want 2 with name defaulting to key", instances)
+	}
+
+	// 键与现有实例重复：整批拒绝，批里的新键也不落库
+	if err := m.CreateInstances("admin", chainId, []model.ChainInstance{{Key: "1-10"}, {Key: "21-30"}}); err == nil {
+		t.Error("duplicated key should reject the whole batch")
+	}
+	assertInPool(t, m, "tpl@21-30", false)
 
 	// 实例运行 id 与已有链同名：引擎池是同一个命名空间
 	saveChain(t, m, "tpl@41-50", varsTestChainDsl)
-	if err := m.CreateInstance("admin", chainId, model.ChainInstance{Key: "41-50", Enabled: true}); err == nil {
+	if err := m.CreateInstances("admin", chainId, []model.ChainInstance{{Key: "41-50"}}); err == nil {
 		t.Error("instance id conflicting with an existing chain should be rejected")
+	}
+	if instances := storedInstances(t, m, chainId); len(instances) != 2 {
+		t.Errorf("a rejected batch must not change instances, got %+v", instances)
 	}
 }
 
@@ -551,5 +569,199 @@ func TestTryRun(t *testing.T) {
 	}
 	if _, err := m.TryRun("admin", "tpl@g1", nil, msg); err == nil {
 		t.Error("TryRun on an instance id should be rejected")
+	}
+}
+
+// TestInstanceEditKeepsChainOffline 链下线时增改实例不隐式上线整条链，
+// 只有 OperateInstance(start) 才显式上线
+func TestInstanceEditKeepsChainOffline(t *testing.T) {
+	m := startModule(t)
+	const chainId = "tpl"
+	saveChain(t, m, chainId, varsTestChainDsl)
+	if err := m.Undeploy("admin", chainId); err != nil {
+		t.Fatalf("Undeploy: %v", err)
+	}
+	assertInPool(t, m, chainId, false)
+
+	// 链下线时新增 enabled 实例：链保持下线，实例不启动
+	if err := m.CreateInstance("admin", chainId, model.ChainInstance{Key: "g1", Enabled: true, Vars: map[string]string{"limit": "10"}}); err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
+	if !storedDef(t, m, chainId).RuleChain.Disabled {
+		t.Error("CreateInstance must not bring a disabled chain online")
+	}
+	assertInPool(t, m, "tpl@g1", false)
+	assertInPool(t, m, chainId, false)
+
+	// 更新实例为 enabled 同样不上线
+	if err := m.UpdateInstance("admin", chainId, "g1", model.ChainInstance{Key: "g1", Enabled: true, Vars: map[string]string{"limit": "20"}}); err != nil {
+		t.Fatalf("UpdateInstance: %v", err)
+	}
+	if !storedDef(t, m, chainId).RuleChain.Disabled {
+		t.Error("UpdateInstance must not bring a disabled chain online")
+	}
+	assertInPool(t, m, "tpl@g1", false)
+
+	// start 显式上线：链恢复运行，enabled 实例一起启动
+	if err := m.OperateInstance("admin", chainId, "g1", "start"); err != nil {
+		t.Fatalf("OperateInstance(start): %v", err)
+	}
+	if storedDef(t, m, chainId).RuleChain.Disabled {
+		t.Error("OperateInstance(start) should bring the chain online")
+	}
+	assertInPool(t, m, "tpl@g1", true)
+
+	// 再下线后批量新建 enabled 实例同样不上线：启停标记保留，链上线后一起启动
+	if err := m.Undeploy("admin", chainId); err != nil {
+		t.Fatalf("Undeploy: %v", err)
+	}
+	if err := m.CreateInstances("admin", chainId, []model.ChainInstance{{Key: "41-50", Enabled: true}}); err != nil {
+		t.Fatalf("CreateInstances: %v", err)
+	}
+	if !storedDef(t, m, chainId).RuleChain.Disabled {
+		t.Error("CreateInstances must not bring a disabled chain online")
+	}
+	assertInPool(t, m, "tpl@41-50", false)
+	if inst, ok := model.FindInstance(storedInstances(t, m, chainId), "41-50"); !ok || !inst.Enabled {
+		t.Errorf("instance should keep its enabled flag, got %+v", inst)
+	}
+	if err := m.Deploy("admin", chainId); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	assertInPool(t, m, "tpl@41-50", true)
+}
+
+// TestListInstancesPaged 分页、keywords 过滤、全量口径统计与 size 上限；
+// 列表按 key 数字感知排序（g2 在 g10 前）
+func TestListInstancesPaged(t *testing.T) {
+	m := startModule(t)
+	const chainId = "tpl"
+	saveChain(t, m, chainId, varsTestChainDsl)
+	// 插入顺序故意乱；g1 启用会跑起来，其余停用
+	first := []model.ChainInstance{
+		{Key: "g10", Enabled: false},
+		{Key: "g1", Enabled: true, Vars: map[string]string{"limit": "10"}},
+		{Key: "alpha", Name: "Alpha One", Enabled: false},
+		{Key: "g2", Name: "beta", Enabled: false},
+	}
+	for _, inst := range first {
+		if err := m.CreateInstance("admin", chainId, inst); err != nil {
+			t.Fatalf("CreateInstance(%s): %v", inst.Key, err)
+		}
+	}
+	keys := func(res model.InstanceListResult) []string {
+		out := make([]string, 0, len(res.Items))
+		for _, s := range res.Items {
+			out = append(out, s.Key)
+		}
+		return out
+	}
+
+	// 不分页返回全部，按 key 数字感知排序
+	res, err := m.ListInstancesPaged("admin", chainId, 1, 0, "")
+	if err != nil {
+		t.Fatalf("ListInstancesPaged: %v", err)
+	}
+	wantOrder := []string{"alpha", "g1", "g2", "g10"}
+	if got := keys(res); !reflect.DeepEqual(got, wantOrder) {
+		t.Errorf("items order = %v, want %v", got, wantOrder)
+	}
+	if res.Total != 4 || res.Size != 0 || res.Page != 1 {
+		t.Errorf("no-pagination result = page %d size %d total %d, want 1/0/4", res.Page, res.Size, res.Total)
+	}
+	if res.RunningTotal != 1 || res.StoppedTotal != 3 {
+		t.Errorf("counts = running %d stopped %d, want 1/3", res.RunningTotal, res.StoppedTotal)
+	}
+
+	// 分页：每页 2 条，页内顺序保持；total 不随页变化
+	res, err = m.ListInstancesPaged("admin", chainId, 2, 2, "")
+	if err != nil {
+		t.Fatalf("ListInstancesPaged(page 2): %v", err)
+	}
+	if got := keys(res); !reflect.DeepEqual(got, []string{"g2", "g10"}) {
+		t.Errorf("page 2 items = %v, want [g2 g10]", got)
+	}
+	if res.Total != 4 {
+		t.Errorf("page 2 total = %d, want 4", res.Total)
+	}
+
+	// page 超界返回空 items（不是 nil），统计仍是全量口径
+	res, err = m.ListInstancesPaged("admin", chainId, 3, 2, "")
+	if err != nil {
+		t.Fatalf("ListInstancesPaged(page overflow): %v", err)
+	}
+	if res.Items == nil || len(res.Items) != 0 {
+		t.Errorf("page overflow items = %+v, want empty non-nil slice", res.Items)
+	}
+	if res.Total != 4 || res.RunningTotal != 1 || res.StoppedTotal != 3 {
+		t.Errorf("page overflow counts = total %d running %d stopped %d, want 4/1/3", res.Total, res.RunningTotal, res.StoppedTotal)
+	}
+
+	// keywords 不区分大小写，键与名都参与匹配；统计字段不受过滤影响
+	res, err = m.ListInstancesPaged("admin", chainId, 1, 0, "BETA")
+	if err != nil {
+		t.Fatalf("ListInstancesPaged(keywords): %v", err)
+	}
+	if got := keys(res); !reflect.DeepEqual(got, []string{"g2"}) {
+		t.Errorf("keywords=BETA items = %v, want [g2]", got)
+	}
+	if res.Total != 1 || res.RunningTotal != 1 || res.StoppedTotal != 3 {
+		t.Errorf("keywords counts = total %d running %d stopped %d, want 1/1/3", res.Total, res.RunningTotal, res.StoppedTotal)
+	}
+	res, _ = m.ListInstancesPaged("admin", chainId, 1, 0, "alpha")
+	if got := keys(res); !reflect.DeepEqual(got, []string{"alpha"}) {
+		t.Errorf("keywords=alpha items = %v, want [alpha]", got)
+	}
+
+	// 过滤 + 分页叠加：过滤后共 3 条（g1/g2/g10），第 2 页只剩 g10
+	res, _ = m.ListInstancesPaged("admin", chainId, 2, 2, "g")
+	if got := keys(res); !reflect.DeepEqual(got, []string{"g10"}) {
+		t.Errorf("keywords=g page 2 items = %v, want [g10]", got)
+	}
+	if res.Total != 3 {
+		t.Errorf("keywords=g total = %d, want 3", res.Total)
+	}
+
+	// size 超上限钳到 MaxInstancePageSize
+	res, _ = m.ListInstancesPaged("admin", chainId, 1, model.MaxInstancePageSize+1, "")
+	if res.Size != model.MaxInstancePageSize || len(res.Items) != 4 {
+		t.Errorf("oversize result = size %d items %d, want size %d items 4", res.Size, len(res.Items), model.MaxInstancePageSize)
+	}
+
+	// 旧接口同源：返回全部且已排序
+	items, err := m.ListInstances("admin", chainId)
+	if err != nil {
+		t.Fatalf("ListInstances: %v", err)
+	}
+	for i, s := range items {
+		if s.Key != wantOrder[i] {
+			t.Errorf("ListInstances[%d] = %s, want %s", i, s.Key, wantOrder[i])
+		}
+	}
+}
+
+// TestCompareNatural 数字感知比较：数字段按数值比，不按字典序
+func TestCompareNatural(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"g2", "g10", -1},
+		{"g10", "g2", 1},
+		{"1-10", "2-3", -1},
+		{"alpha", "g1", -1},
+		{"a2b", "a10b", -1},
+		{"x2y", "x2z", -1},
+		{"abc", "abc", 0},
+		{"01", "1", 0}, // 数值相等视为相同，稳定性交给排序
+		{"", "a", -1},
+		{"a", "", 1},
+		// 大数不溢出：按长度比较
+		{"99999999999999999999", "100000000000000000", 1},
+	}
+	for _, c := range cases {
+		if got := compareNatural(c.a, c.b); got != c.want {
+			t.Errorf("compareNatural(%q, %q) = %d, want %d", c.a, c.b, got, c.want)
+		}
 	}
 }

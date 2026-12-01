@@ -42,7 +42,13 @@ type ChainLifecycleListener interface {
 // 运行 id 为 链id@key；各方法的语义见 rule 模块 instances.go
 type InstanceService interface {
 	ListInstances(username, chainId string) ([]model.ChainInstanceStatus, error)
+	// ListInstancesPaged 分页实例列表：page 从 1 计，size<=0 不分页返回全部（单页上限
+	// model.MaxInstancePageSize）；keywords 对键/名不区分大小写包含匹配。
+	// 结果带过滤后总数与全量口径的 runningTotal/stoppedTotal，详见 model.InstanceListResult
+	ListInstancesPaged(username, chainId string, page, size int, keywords string) (model.InstanceListResult, error)
 	CreateInstance(username, chainId string, inst model.ChainInstance) error
+	// CreateInstances 批量新增实例，整批生效或整批拒绝，不改变链的上线状态
+	CreateInstances(username, chainId string, instances []model.ChainInstance) error
 	UpdateInstance(username, chainId, key string, inst model.ChainInstance) error
 	DeleteInstance(username, chainId, key string) error
 	OperateInstance(username, chainId, key, opType string) error
