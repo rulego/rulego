@@ -45,14 +45,24 @@ func (m *Module) getOrCreateGroupState(username, groupName string) (*userMcpStat
 	}
 	m.mu.RUnlock()
 
+	// 锁外构建并装载工具：loadGroupTools→registerMCPTool 内部要拿 m.mu，
+	// 持写锁调用会自死锁（sync.RWMutex 不可重入）。
+	// 并发首访可能重复构建，输的一方整体丢弃，map 里只会留下构建完整的状态。
+	state := m.buildGroupState(username, groupName)
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// double-check
-	if state, ok := m.groupUsers[key]; ok {
-		return state, nil
+	if existing, ok := m.groupUsers[key]; ok {
+		m.mu.Unlock()
+		return existing, nil
 	}
+	m.groupUsers[key] = state
+	m.mu.Unlock()
 
+	return state, nil
+}
+
+// buildGroupState 构建分组 MCP 状态并装载该组的全部工具
+func (m *Module) buildGroupState(username, groupName string) *userMcpState {
 	apiKey := m.cfg.GetApiKeyByUsername(username)
 	mcpServer := mcpserver.NewMCPServer("RuleGo MCP Server - "+groupName, "1.0.0")
 	httpServer := mcpserver.NewStreamableHTTPServer(mcpServer,
@@ -63,12 +73,10 @@ func (m *Module) getOrCreateGroupState(username, groupName string) (*userMcpStat
 		mcpServer:  mcpServer,
 		httpServer: httpServer,
 	}
-	m.groupUsers[key] = state
 
-	// 加载该组的工具
 	m.loadGroupTools(state, username, groupName)
 
-	return state, nil
+	return state
 }
 
 // HandleGroupMCP 处理分组 MCP StreamableHTTP 请求（GET/POST/DELETE）

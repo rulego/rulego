@@ -1,7 +1,9 @@
 package mcp
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/rulego/rulego/server/config"
 )
@@ -246,5 +248,94 @@ func TestIsGroupExists(t *testing.T) {
 				t.Errorf("isGroupExists(%q) = %v, want %v", tt.groupName, got, tt.want)
 			}
 		})
+	}
+}
+
+// getOrCreateGroupState 曾在持有写锁期间经 loadGroupTools→registerMCPTool 重入 m.mu.Lock
+// （sync.RWMutex 不可重入），首个命中管理 API 工具的分组请求即自死锁并卡死整个 MCP 服务。
+func TestGetOrCreateGroupStateRuleApiTools(t *testing.T) {
+	m := New()
+	m.cfg = &config.Config{
+		MCP: config.MCPConfig{
+			Enable: true,
+			Groups: map[string]string{
+				"manager": "preview_rule_chain,save_rule_chain,list_rule_chains,get_rule_chain,delete_rule_chain,operate_rule_chain,execute_rule_chain,list_components,get_component_doc",
+			},
+		},
+	}
+	m.initGroups()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		state, err := m.getOrCreateGroupState("testuser", "manager")
+		if err != nil {
+			t.Errorf("getOrCreateGroupState error: %v", err)
+			return
+		}
+		if state == nil || state.mcpServer == nil {
+			t.Error("getOrCreateGroupState returned nil state")
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("getOrCreateGroupState did not return within 5s: m.mu re-entrant deadlock")
+	}
+
+	m.mu.RLock()
+	registered := len(m.userToolDefs["testuser"])
+	m.mu.RUnlock()
+	if registered != 9 {
+		t.Errorf("registered %d tools, want 9", registered)
+	}
+}
+
+// 并发首访同一分组：锁外构建允许重复劳动，但 map 中必须只留一个实例且全员拿到同一状态。
+func TestGetOrCreateGroupStateConcurrent(t *testing.T) {
+	m := New()
+	m.cfg = &config.Config{
+		MCP: config.MCPConfig{
+			Enable: true,
+			Groups: map[string]string{
+				"manager": "list_rule_chains,get_rule_chain",
+			},
+		},
+	}
+	m.initGroups()
+
+	const n = 8
+	var wg sync.WaitGroup
+	states := make([]*userMcpState, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			s, err := m.getOrCreateGroupState("testuser", "manager")
+			if err != nil {
+				t.Errorf("getOrCreateGroupState error: %v", err)
+				return
+			}
+			states[i] = s
+		}(i)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent getOrCreateGroupState did not finish within 10s")
+		return
+	}
+
+	for i, s := range states {
+		if s != states[0] {
+			t.Fatalf("goroutine %d got different state instance", i)
+		}
 	}
 }
