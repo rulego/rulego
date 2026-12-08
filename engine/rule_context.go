@@ -124,6 +124,11 @@ type ContextObserver struct {
 	firedJoins map[string]struct{}
 	// 是否注册过 join 完成事件，未注册时 executedNode 跳过加锁检查
 	hasJoinEvents int32
+	// activeJoins 续流未结清的 join 数。续流不计入祖先的 waitingCount（到达即结清），
+	// 祖先计数归零时续流可能尚未发出，完成回调须等它归零
+	activeJoins int32
+	// heldCompletions 因 activeJoins>0 暂扣的完成回调，归零时触发
+	heldCompletions []*DefaultRuleContext
 	sync.RWMutex
 }
 
@@ -314,6 +319,38 @@ func (c *ContextObserver) fireLocked(joinNodeId string, item joinNodeCallback) {
 	item.callback(msgList)
 }
 
+// continuationStarted join 续流开始，activeJoins 加一
+func (c *ContextObserver) continuationStarted() {
+	c.Lock()
+	c.activeJoins++
+	c.Unlock()
+}
+
+// holdCompletion 有 join 续流未结清时扣住完成回调，返回 true 表示已扣住
+func (c *ContextObserver) holdCompletion(ctx *DefaultRuleContext) bool {
+	c.Lock()
+	defer c.Unlock()
+	if c.activeJoins == 0 {
+		return false
+	}
+	c.heldCompletions = append(c.heldCompletions, ctx)
+	return true
+}
+
+// continuationSettled join 续流结清，activeJoins 减一；归零时触发扣住的完成回调
+func (c *ContextObserver) continuationSettled() {
+	c.Lock()
+	c.activeJoins--
+	var held []*DefaultRuleContext
+	if c.activeJoins <= 0 {
+		held, c.heldCompletions = c.heldCompletions, nil
+	}
+	c.Unlock()
+	for _, ctx := range held {
+		ctx.onAllNodeCompleted()
+	}
+}
+
 // joinNodeCallback represents a callback function for when a join node completes.
 type joinNodeCallback struct {
 	lcaNodeId  string //joinNodeId 节点最近共同祖先节点
@@ -350,11 +387,14 @@ type DefaultRuleContext struct {
 	// joinArrivalSettled 标记本上下文到父节点的边已在 TellCollect 到达时提前
 	// 结清。本子树（join 续流）完成后的向上传递只能通知，不得再扣减父链计数
 	joinArrivalSettled int32
-	// settlePending 置 1 表示 join 续流的完成传播曾在本上下文因 waitingCount>0
-	// 停下（有分支边未结清）。之后边结清路径把计数归零时据此补触发完成块。
+	// settlePending 置 1 表示 join 续流的传播（完成，或到达下游 join）曾在本上下文因
+	// waitingCount>0 停下（有分支边未结清）。之后边结清路径把计数归零时据此补触发完成块。
 	// 没有它，续流传播与最后到达分支的结清交错时两条路径都不会触发完成回调：
 	// 传播侧停在计数>0，结清侧（childDoneWithoutCallback）按设计不触发完成
 	settlePending int32
+	// joinContinuation 本上下文是否发出了 join 的续流（只有首条到达的上下文会发出）：
+	// 0 否，1 在飞，2 已结清（子计数归零）
+	joinContinuation int32
 	// Parent rule context.
 	parentRuleCtx *DefaultRuleContext
 	// Event that triggers once when all child nodes have completed, executed only once.
@@ -711,6 +751,11 @@ func (ctx *DefaultRuleContext) TellCollect(msg types.RuleMsg, callback func(msgL
 		}
 	}
 	state := ctx.observer.addInMsg(selfNodeId, fromId, lcaNodeId, expectedFromIds, joinAncestors, msg, errStr, callback)
+	if state == joinArrivalFirst {
+		// 续流只由首条到达的上下文发出。须先于下面的到达结清：那是上游 join 续流的
+		// 结清，后登记会让计数先减后加而瞬时归零
+		ctx.beginJoinContinuation()
+	}
 	if state == joinArrivalDropped && ctx.config.Logger != nil {
 		ctx.config.Logger.Warnf("join node %s already completed, message from %s dropped", selfNodeId, fromId)
 	}
@@ -1161,6 +1206,21 @@ func (ctx *DefaultRuleContext) childDone() {
 		if atomic.CompareAndSwapInt32(&ctx.onAllNodeCompletedDone, 0, 1) {
 			ctx.onSubtreeCompleted(true)
 		}
+		ctx.settleJoinContinuation()
+	}
+}
+
+// beginJoinContinuation 登记本上下文发出的 join 续流，子计数归零时结清
+func (ctx *DefaultRuleContext) beginJoinContinuation() {
+	atomic.StoreInt32(&ctx.joinContinuation, 1)
+	ctx.observer.continuationStarted()
+}
+
+// settleJoinContinuation join 续流结清。排在完成块之后：续流沿途的完成标记先落定，
+// 暂扣的完成回调再触发
+func (ctx *DefaultRuleContext) settleJoinContinuation() {
+	if atomic.CompareAndSwapInt32(&ctx.joinContinuation, 1, 2) {
+		ctx.observer.continuationSettled()
 	}
 }
 
@@ -1191,9 +1251,11 @@ func (ctx *DefaultRuleContext) onSubtreeCompleted(propagate bool) {
 		//记录当前节点执行完成
 		observer.executedNode(selfId)
 	}
-	//完成回调
+	//完成回调：join 续流未结清时暂扣，见 holdCompletion
 	if onAllNodeCompleted != nil {
-		onAllNodeCompleted()
+		if observer == nil || !observer.holdCompletion(ctx) {
+			onAllNodeCompleted()
+		}
 	}
 }
 
@@ -1255,11 +1317,13 @@ func (ctx *DefaultRuleContext) childDoneWithoutCallback() {
 			observer.executedNode(selfId)
 		}
 
-		// join 续流的完成传播曾在本节点因计数>0 停下并置位 settlePending：此刻
-		// 本分支边结清归零，续流必然已经跑完，由这里补触发完成块并继续向上
+		// join 续流的传播曾在本节点因计数>0 停下并置位 settlePending：此刻
+		// 本分支边结清归零，补触发完成块并继续向上。续流此时未必跑完，
+		// 完成回调由 activeJoins 把关
 		if atomic.LoadInt32(&ctx.settlePending) == 1 {
 			ctx.notifySettledAncestors()
 		}
+		ctx.settleJoinContinuation()
 	}
 }
 

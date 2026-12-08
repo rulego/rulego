@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -716,4 +717,495 @@ func TestInclusiveMultiRelationNoEarlyCompletion(t *testing.T) {
 	assert.True(t, ok, "快分支 fastB 应已执行")
 	_, ok = rec.elapsed("slowB")
 	assert.True(t, ok, "链完成回调触发时慢分支 slowB 尚未完成：完成回调被提前触发，后续分支游离于计数外")
+}
+
+// joinCompletionRecorder 记录尾部节点相对链完成回调的执行先后
+type joinCompletionRecorder struct {
+	tails []string // 须先于链完成回调执行的节点
+
+	mu               sync.Mutex
+	done             map[string]struct{} // 已执行的尾部节点
+	inSnapshot       int                 // 链完成快照含有的尾部节点数
+	doneAtCompletion int                 // 链完成回调触发时已执行的尾部节点数
+	completed        chan struct{}
+}
+
+func newJoinCompletionRecorder(tails ...string) *joinCompletionRecorder {
+	return &joinCompletionRecorder{
+		tails:     tails,
+		done:      make(map[string]struct{}),
+		completed: make(chan struct{}),
+	}
+}
+
+func (r *joinCompletionRecorder) onEnd(ctx types.RuleContext, _ types.RuleMsg, _ error, _ string) {
+	for _, id := range r.tails {
+		if ctx.GetSelfId() == id {
+			r.mu.Lock()
+			r.done[id] = struct{}{}
+			r.mu.Unlock()
+			return
+		}
+	}
+}
+
+func (r *joinCompletionRecorder) onChainCompleted(_ types.RuleContext, snapshot types.RuleChainRunSnapshot) {
+	r.mu.Lock()
+	for _, log := range snapshot.Logs {
+		for _, id := range r.tails {
+			if log.Id == id {
+				r.inSnapshot++
+			}
+		}
+	}
+	r.mu.Unlock()
+	// 链完成处理里 OnRuleChainCompleted 排在 OnAllNodeCompleted 之后，以它为等待点
+	close(r.completed)
+}
+
+func (r *joinCompletionRecorder) onAllCompleted() {
+	r.mu.Lock()
+	r.doneAtCompletion = len(r.done)
+	r.mu.Unlock()
+}
+
+// assertCompletedAfterTails 链完成回调须晚于全部尾部节点：尾部节点都已执行，
+// 且出现在链完成快照里
+func (r *joinCompletionRecorder) assertCompletedAfterTails(t *testing.T) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, id := range r.tails {
+		_, ok := r.done[id]
+		assert.True(t, ok, "尾部节点 %s 未执行", id)
+	}
+	assert.True(t, r.doneAtCompletion == len(r.tails),
+		"链完成回调触发时尾部节点未全部执行：%d/%d", r.doneAtCompletion, len(r.tails))
+	assert.True(t, r.inSnapshot == len(r.tails),
+		"链完成快照缺少尾部节点：%d/%d", r.inSnapshot, len(r.tails))
+}
+
+// runJoinCompletionChain 执行一次链并等待完成。wait 为 true 走 OnMsgAndWait，以其
+// 返回时刻为链完成。异步模式传入自定义 context：引擎在链完成时取消它，完成回调
+// 若早于尾部节点触发，尾部节点的派发会被取消
+func runJoinCompletionChain(t *testing.T, e types.RuleEngine, msg types.RuleMsg, rec *joinCompletionRecorder, wait bool) {
+	t.Helper()
+	const completionWait = 5 * time.Second
+	opts := []types.RuleContextOption{
+		types.WithOnEnd(rec.onEnd),
+		types.WithOnRuleChainCompleted(rec.onChainCompleted),
+	}
+	if wait {
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			e.OnMsgAndWait(msg, opts...)
+		}()
+		select {
+		case <-returned:
+		case <-time.After(completionWait):
+			t.Fatal("OnMsgAndWait 未返回")
+		}
+		rec.mu.Lock()
+		rec.doneAtCompletion = len(rec.done)
+		rec.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.OnMsg(msg, append(opts, types.WithContext(ctx), types.WithOnAllNodeCompleted(rec.onAllCompleted))...)
+	select {
+	case <-rec.completed:
+	case <-time.After(completionWait):
+		t.Fatal("链完成回调未触发")
+	}
+}
+
+// twoLevelJoinDsl 两级 join：外层 join 的最后一条边是慢支，它到达时外层 join 才触发
+//
+//	fork → fast(150ms) ──→ J1 ──────→ J2 → end
+//	fork → J1                          ↑
+//	fork → slow(700ms) ───────────────┘
+func twoLevelJoinDsl(chainId string) string {
+	return fmt.Sprintf(`{"ruleChain":{"id":%q},"metadata":{"nodes":[
+	      {"id":"fork","type":"fork"},
+	      {"id":"fast","type":"delay","configuration":{"delayMs":"150"}},
+	      {"id":"slow","type":"delay","configuration":{"delayMs":"700"}},
+	      {"id":"J1","type":"join"},
+	      {"id":"J2","type":"join"},
+	      {"id":"end","type":"end"}
+	    ],"connections":[
+	      {"fromId":"fork","toId":"fast","type":"Success"},
+	      {"fromId":"fork","toId":"J1","type":"Success"},
+	      {"fromId":"fork","toId":"slow","type":"Success"},
+	      {"fromId":"fast","toId":"J1","type":"Success"},
+	      {"fromId":"J1","toId":"J2","type":"Success"},
+	      {"fromId":"slow","toId":"J2","type":"Success"},
+	      {"fromId":"J2","toId":"end","type":"Success"}
+	    ]}}`, chainId)
+}
+
+// TestJoinNestedCompletionWaitsContinuation 两级 join：外层 join 由最后一条边的
+// 到达触发，此刻续流尚未发出而祖先计数已经归零，链完成回调不得随之触发
+func TestJoinNestedCompletionWaitsContinuation(t *testing.T) {
+	e, err := New("join_nested_completion_test", []byte(twoLevelJoinDsl("join_nested_completion_test")),
+		WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del("join_nested_completion_test")
+
+	rec := newJoinCompletionRecorder("end")
+	runJoinCompletionChain(t, e, types.NewMsg(0, "T", types.JSON, nil, "{}"), rec, false)
+	rec.assertCompletedAfterTails(t)
+
+	// 同步等待模式须等续流跑完再返回
+	rec = newJoinCompletionRecorder("end")
+	runJoinCompletionChain(t, e, types.NewMsg(0, "T", types.JSON, nil, "{}"), rec, true)
+	rec.assertCompletedAfterTails(t)
+}
+
+// TestJoinNestedCompletionWaitsFanOutContinuation 内层 join 的续流扇出到外层 join
+// 与旁路叶子：叶子先完成，续流的完成传播停在还有边未结清的祖先上并置位
+// settlePending；最后一条边结清时外层 join 才触发，链完成回调同样不得随之触发
+//
+//	fork → A → J1 → M ──→ J2 → end
+//	fork │           └→ L(300ms) ↑
+//	fork → B(700ms) ────────────┘
+func TestJoinNestedCompletionWaitsFanOutContinuation(t *testing.T) {
+	js := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"type":"jsTransform","name":%q,"configuration":{"jsScript":"msg='%s'; return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}`, id, id, id)
+	}
+	dsl := fmt.Sprintf(`{"ruleChain":{"id":"join_nested_fanout_test"},"metadata":{"nodes":[
+	      {"id":"fork","type":"fork"},
+	      %s,
+	      {"id":"J1","type":"join"},
+	      %s,
+	      {"id":"L","type":"delay","configuration":{"delayMs":"300"}},
+	      {"id":"B","type":"delay","configuration":{"delayMs":"700"}},
+	      {"id":"J2","type":"join","configuration":{"mergeToMap":true}},
+	      {"id":"end","type":"end"}
+	    ],"connections":[
+	      {"fromId":"fork","toId":"A","type":"Success"},
+	      {"fromId":"fork","toId":"B","type":"Success"},
+	      {"fromId":"A","toId":"J1","type":"Success"},
+	      {"fromId":"J1","toId":"M","type":"Success"},
+	      {"fromId":"M","toId":"J2","type":"Success"},
+	      {"fromId":"M","toId":"L","type":"Success"},
+	      {"fromId":"B","toId":"J2","type":"Success"},
+	      {"fromId":"J2","toId":"end","type":"Success"}
+	    ]}}`, js("A"), js("M"))
+	e, err := New("join_nested_fanout_test", []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del("join_nested_fanout_test")
+
+	rec := newJoinCompletionRecorder("end")
+	runJoinCompletionChain(t, e, types.NewMsg(0, "T", types.JSON, nil, "{}"), rec, false)
+	rec.assertCompletedAfterTails(t)
+}
+
+// TestJoinNestedCompletionShapes 其余嵌套形状下链完成回调同样须晚于尾部节点。
+// 条件跳过：外层 join 的前驱被 switch 跳过，靠 LCA 排空兜底放行，与祖先计数归零
+// 同时发生；超时：外层 join 走 Failure 续流收尾，这条续流同样要计入结清。
+// 单级 join 与续流直达叶子作对照
+func TestJoinNestedCompletionShapes(t *testing.T) {
+	js := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"type":"jsTransform","name":%q,"configuration":{"jsScript":"msg='%s'; return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}`, id, id, id)
+	}
+	delay := func(id string, ms int) string {
+		return fmt.Sprintf(`{"id":%q,"type":"delay","configuration":{"delayMs":"%d"}}`, id, ms)
+	}
+	join := func(id string, timeout int) string {
+		return fmt.Sprintf(`{"id":%q,"type":"join","configuration":{"timeout":%d}}`, id, timeout)
+	}
+	end := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"type":"end"}`, id)
+	}
+	fork := `{"id":"fork","type":"fork"}`
+	swich := `{"id":"swich","type":"jsFilter","configuration":{"jsScript":"return msg.temperature > 50;"}}`
+	tests := []struct {
+		name  string
+		nodes []string
+		conns [][3]string
+		msg   string
+		tails []string
+	}{
+		{
+			name: "三级嵌套",
+			nodes: []string{fork, js("A"), delay("B", 200), delay("C", 400),
+				join("J1", 5), join("J2", 5), join("J3", 5), end("end")},
+			conns: [][3]string{
+				{"fork", "A", "Success"}, {"fork", "B", "Success"}, {"fork", "C", "Success"},
+				{"A", "J1", "Success"}, {"B", "J2", "Success"}, {"C", "J3", "Success"},
+				{"J1", "J2", "Success"}, {"J2", "J3", "Success"}, {"J3", "end", "Success"},
+			},
+			tails: []string{"end"},
+		},
+		{
+			name:  "外层 join 的前驱被条件跳过",
+			nodes: []string{fork, js("A"), join("J1", 5), swich, js("tA"), js("tB"), join("J2", 5), end("end")},
+			conns: [][3]string{
+				{"fork", "A", "Success"}, {"fork", "swich", "Success"},
+				{"A", "J1", "Success"},
+				{"swich", "tA", "True"}, {"swich", "tB", "False"},
+				{"tB", "J2", "Success"}, {"J1", "J2", "Success"}, {"J2", "end", "Success"},
+			},
+			// temperature>50：tB 不执行，J2 的前驱 tB 永远不会送达
+			msg:   `{"temperature":60}`,
+			tails: []string{"end"},
+		},
+		{
+			name:  "外层 join 超时走 Failure 续流",
+			nodes: []string{fork, js("A"), join("J1", 5), delay("B", 2000), join("J2", 1), end("end")},
+			conns: [][3]string{
+				{"fork", "A", "Success"}, {"fork", "B", "Success"},
+				{"A", "J1", "Success"}, {"J1", "J2", "Success"}, {"B", "J2", "Success"},
+				{"J2", "end", "Failure"},
+			},
+			tails: []string{"end"},
+		},
+		{
+			name: "内层续流扇出到两个外层 join",
+			nodes: []string{fork, js("A"), join("J1", 5), js("M"), delay("B", 300), join("J2", 5),
+				end("end1"), delay("C", 500), join("J3", 5), end("end2")},
+			conns: [][3]string{
+				{"fork", "A", "Success"}, {"fork", "B", "Success"}, {"fork", "C", "Success"},
+				{"A", "J1", "Success"}, {"J1", "M", "Success"},
+				{"M", "J2", "Success"}, {"B", "J2", "Success"}, {"J2", "end1", "Success"},
+				{"M", "J3", "Success"}, {"C", "J3", "Success"}, {"J3", "end2", "Success"},
+			},
+			tails: []string{"end1", "end2"},
+		},
+		{
+			name:  "单级 join",
+			nodes: []string{fork, delay("A", 100), delay("B", 200), join("J", 5), end("end")},
+			conns: [][3]string{
+				{"fork", "A", "Success"}, {"fork", "B", "Success"},
+				{"A", "J", "Success"}, {"B", "J", "Success"}, {"J", "end", "Success"},
+			},
+			tails: []string{"end"},
+		},
+		{
+			name:  "续流直达叶子，无 end 节点",
+			nodes: []string{fork, delay("fast", 150), delay("slow", 700), join("J1", 5), join("J2", 5), js("leaf")},
+			conns: [][3]string{
+				{"fork", "fast", "Success"}, {"fork", "J1", "Success"}, {"fork", "slow", "Success"},
+				{"fast", "J1", "Success"}, {"J1", "J2", "Success"}, {"slow", "J2", "Success"},
+				{"J2", "leaf", "Success"},
+			},
+			tails: []string{"leaf"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			connList := make([]string, 0, len(tt.conns))
+			for _, c := range tt.conns {
+				connList = append(connList, fmt.Sprintf(`{"fromId":%q,"toId":%q,"type":%q}`, c[0], c[1], c[2]))
+			}
+			const chainId = "join_nested_shapes_test"
+			dsl := fmt.Sprintf(`{"ruleChain":{"id":%q},"metadata":{"nodes":[%s],"connections":[%s]}}`,
+				chainId, strings.Join(tt.nodes, ","), strings.Join(connList, ","))
+			e, err := New(chainId, []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+			assert.Nil(t, err)
+			defer Del(chainId)
+
+			msg := tt.msg
+			if msg == "" {
+				msg = "{}"
+			}
+			rec := newJoinCompletionRecorder(tt.tails...)
+			runJoinCompletionChain(t, e, types.NewMsg(0, "T", types.JSON, nil, msg), rec, false)
+			rec.assertCompletedAfterTails(t)
+		})
+	}
+}
+
+// TestJoinNestedCompletionInSubChain flow 节点以子链根的完成回调汇总各分支的结束
+// 消息；子链内两级 join 的续流未跑完就汇总，尾部节点会从输出中漏掉
+//
+//	flow(join_nested_flow_sub) → out
+//	  子链：fork → fast(150ms) → J1 ──→ J2 → tailSub
+//	        fork → J1                  ↑
+//	        fork → slow(700ms) ────────┘
+func TestJoinNestedCompletionInSubChain(t *testing.T) {
+	js := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"type":"jsTransform","name":%q,"configuration":{"jsScript":"msg='%s'; return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}`, id, id, id)
+	}
+	pass := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"type":"jsTransform","configuration":{"jsScript":"return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}`, id)
+	}
+	sub := fmt.Sprintf(`{"ruleChain":{"id":"join_nested_flow_sub","root":false},"metadata":{"nodes":[
+	      {"id":"fork","type":"fork"},
+	      {"id":"fast","type":"delay","configuration":{"delayMs":"150"}},
+	      {"id":"slow","type":"delay","configuration":{"delayMs":"700"}},
+	      {"id":"J1","type":"join"},
+	      {"id":"J2","type":"join"},
+	      %s
+	    ],"connections":[
+	      {"fromId":"fork","toId":"fast","type":"Success"},
+	      {"fromId":"fork","toId":"J1","type":"Success"},
+	      {"fromId":"fork","toId":"slow","type":"Success"},
+	      {"fromId":"fast","toId":"J1","type":"Success"},
+	      {"fromId":"J1","toId":"J2","type":"Success"},
+	      {"fromId":"slow","toId":"J2","type":"Success"},
+	      {"fromId":"J2","toId":"tailSub","type":"Success"}
+	    ]}}`, js("tailSub"))
+	config := NewConfig(types.WithDefaultPool())
+	_, err := New("join_nested_flow_sub", []byte(sub), WithConfig(config))
+	assert.Nil(t, err)
+	defer Del("join_nested_flow_sub")
+
+	dsl := fmt.Sprintf(`{"ruleChain":{"id":"join_nested_flow_test"},"metadata":{"nodes":[
+	      {"id":"f","type":"flow","configuration":{"extend":false,"targetId":"join_nested_flow_sub"}},
+	      %s
+	    ],"connections":[
+	      {"fromId":"f","toId":"out","type":"Success"}
+	    ]}}`, pass("out"))
+	rec := runJoinBranchChain(t, "join_nested_flow_test", []byte(dsl), 3*time.Second)
+
+	var branches []struct {
+		NodeId string `json:"nodeId"`
+	}
+	assert.Nil(t, json.Unmarshal([]byte(rec.output("f")), &branches))
+	assert.True(t, len(branches) == 1 && branches[0].NodeId == "tailSub",
+		"flow 输出应含子链尾部的结束消息，实际 %s", rec.output("f"))
+}
+
+// TestForLoopBodyNestedJoin 循环体内两级 join：每轮以体内全部节点跑完为结束。
+// 外层 join 触发时续流尚未发出，提前结束会让本轮尾部的产出落在轮次之外
+//
+//	for(1..2, mode=1) → bodyFork → bFastD(50ms) → bFast → J1 ──→ J2 → tail
+//	                             └───────────────────────────→ J1
+//	                       bodyFork → bSlowD(200ms) → bSlow ────────→ J2
+//	for → out
+func TestForLoopBodyNestedJoin(t *testing.T) {
+	js := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"type":"jsTransform","name":%q,"configuration":{"jsScript":"msg='%s'+metadata._loopItem; return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}`, id, id, id)
+	}
+	dsl := fmt.Sprintf(`{
+	  "ruleChain": {"id": "join_loop_nested_test", "name": "join_loop_nested"},
+	  "metadata": {
+	    "nodes": [
+	      {"id":"forNode","type":"for","name":"循环","configuration":{"range":"1..2","do":"bodyFork","mode":1}},
+	      {"id":"bodyFork","type":"fork","name":"循环体分支"},
+	      {"id":"bFastD","type":"delay","configuration":{"delayMs":"50"}},
+	      {"id":"bSlowD","type":"delay","configuration":{"delayMs":"200"}},
+	      {"id":"J1","type":"join","configuration":{"mergeToMap":true,"timeout":5}},
+	      {"id":"J2","type":"join","configuration":{"mergeToMap":true,"timeout":5}},
+	      %s,%s,
+	      {"id":"tail","type":"jsTransform","configuration":{"jsScript":"return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}},
+	      {"id":"out","type":"jsTransform","configuration":{"jsScript":"return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}
+	    ],
+	    "connections": [
+	      {"fromId":"bodyFork","toId":"bFastD","type":"Success"},
+	      {"fromId":"bodyFork","toId":"bSlowD","type":"Success"},
+	      {"fromId":"bodyFork","toId":"J1","type":"Success"},
+	      {"fromId":"bFastD","toId":"bFast","type":"Success"},
+	      {"fromId":"bSlowD","toId":"bSlow","type":"Success"},
+	      {"fromId":"bFast","toId":"J1","type":"Success"},
+	      {"fromId":"J1","toId":"J2","type":"Success"},
+	      {"fromId":"bSlow","toId":"J2","type":"Success"},
+	      {"fromId":"J2","toId":"tail","type":"Success"},
+	      {"fromId":"forNode","toId":"out","type":"Success"}
+	    ]
+	  }
+	}`, js("bFast"), js("bSlow"))
+
+	// 每轮的尾部产出即 J2 的合并结果，须带当轮的 bFast、bSlow
+	mergedList, _ := runLoopJoinChain(t, "join_loop_nested_test", dsl)
+	assert.True(t, len(mergedList) == 2, "两轮迭代应各产出一次合并，实际 %d 次：%v", len(mergedList), mergedList)
+	seen := make(map[string]bool)
+	for _, m := range mergedList {
+		seen[fmt.Sprintf("%v|%v", m["bFast"], m["bSlow"])] = true
+	}
+	assert.True(t, seen["bFast1|bSlow1"] && seen["bFast2|bSlow2"],
+		"每轮合并须集齐当轮的 bFast、bSlow，实际 %v", seen)
+}
+
+// TestJoinNestedCompletionOnContextCancel 外层 join 等待前驱期间 context 被取消：
+// join 走 Failure 分支收尾，链完成回调仍须触发，不得被续流计数一直扣住
+func TestJoinNestedCompletionOnContextCancel(t *testing.T) {
+	e, err := New("join_nested_cancel_test", []byte(twoLevelJoinDsl("join_nested_cancel_test")),
+		WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del("join_nested_cancel_test")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	completed := make(chan struct{})
+	e.OnMsg(types.NewMsg(0, "T", types.JSON, nil, "{}"),
+		types.WithContext(ctx), types.WithOnAllNodeCompleted(func() { close(completed) }))
+	time.Sleep(300 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-completed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("context 取消后链完成回调未触发")
+	}
+}
+
+// TestJoinNestedCompletionHighVolume 嵌套 join 链高并发下同步等待：每条消息都须
+// 在尾部节点执行后返回，不挂死、不提前
+//
+//	fork → A(30ms) → J1 ──→ J2 → end
+//	fork → J1              ↑
+//	fork → B(60ms) ────────┘
+func TestJoinNestedCompletionHighVolume(t *testing.T) {
+	js := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"type":"jsTransform","name":%q,"configuration":{"jsScript":"msg='%s'; return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}`, id, id, id)
+	}
+	dsl := fmt.Sprintf(`{"ruleChain":{"id":"join_nested_high_volume_test"},"metadata":{"nodes":[
+	      {"id":"fork","type":"fork"},
+	      {"id":"A","type":"delay","configuration":{"delayMs":"30"}},
+	      {"id":"B","type":"delay","configuration":{"delayMs":"60"}},
+	      {"id":"J1","type":"join"},
+	      {"id":"J2","type":"join"},
+	      %s
+	    ],"connections":[
+	      {"fromId":"fork","toId":"A","type":"Success"},
+	      {"fromId":"fork","toId":"B","type":"Success"},
+	      {"fromId":"fork","toId":"J1","type":"Success"},
+	      {"fromId":"A","toId":"J1","type":"Success"},
+	      {"fromId":"J1","toId":"J2","type":"Success"},
+	      {"fromId":"B","toId":"J2","type":"Success"},
+	      {"fromId":"J2","toId":"end","type":"Success"}
+	    ]}}`, js("end"))
+	e, err := New("join_nested_high_volume_test", []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del("join_nested_high_volume_test")
+
+	// 每条消息限时：正常完成在 60ms 量级，5s 仍不返回即视为挂死
+	const waitTimeout = 5 * time.Second
+	var hangs, early int32
+	var wg sync.WaitGroup
+	workers := 8
+	perWorker := 30
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				rec := newJoinCompletionRecorder("end")
+				returned := make(chan struct{})
+				go func() {
+					defer close(returned)
+					e.OnMsgAndWait(types.NewMsg(0, "T", types.JSON, nil, "{}"), types.WithOnEnd(rec.onEnd))
+				}()
+				select {
+				case <-returned:
+					rec.mu.Lock()
+					done := len(rec.done)
+					rec.mu.Unlock()
+					if done == 0 {
+						atomic.AddInt32(&early, 1)
+					}
+				case <-time.After(waitTimeout):
+					atomic.AddInt32(&hangs, 1)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	assert.True(t, atomic.LoadInt32(&hangs) == 0, "同步等待挂死 %d 次", atomic.LoadInt32(&hangs))
+	assert.True(t, atomic.LoadInt32(&early) == 0, "同步等待早于尾部节点返回 %d 次", atomic.LoadInt32(&early))
 }
