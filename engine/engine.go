@@ -1339,7 +1339,7 @@ func (e *RuleEngine) onMsgAndWait(msg types.RuleMsg, wait bool, opts ...types.Ru
 }
 
 // processRestoreNodes 处理多节点恢复执行
-// 1. 创建父节点上下文，设置waitingCount
+// 1. 创建父节点上下文，设置在途子节点数
 // 2. 遍历恢复节点，创建子上下文并执行
 func (e *RuleEngine) processRestoreNodes(rootCtxCopy *DefaultRuleContext, msg types.RuleMsg) {
 	restoreInfo := rootCtxCopy.restoreNodeInfo
@@ -1370,8 +1370,8 @@ func (e *RuleEngine) processRestoreNodes(rootCtxCopy *DefaultRuleContext, msg ty
 	parentCtx := rootCtxCopy.NewNextNodeRuleContext(parentNode)
 	// 手动设置 self 为 parentNode
 	parentCtx.self = parentNode
-	// 设置 waitingCount
-	parentCtx.waitingCount = int32(len(restoreInfo.NodeRequests))
+	// 设置在途子节点数
+	parentCtx.setPendingChildren(int32(len(restoreInfo.NodeRequests)))
 	// rootCtxCopy 是根，parentCtx 是 Fork 节点。
 	parentCtx.parentRuleCtx = rootCtxCopy
 
@@ -1398,7 +1398,7 @@ func (e *RuleEngine) processRestoreNodes(rootCtxCopy *DefaultRuleContext, msg ty
 
 			childCtx.TellNext(msgCopy, childCtx.relationTypes...)
 		} else {
-			// 节点找不到，减少 waitingCount
+			// 节点找不到，结清在途计数
 			parentCtx.childDone()
 			e.Config.Logger.Errorf("Restore node id=%s not found", req.NodeId)
 		}

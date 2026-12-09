@@ -135,9 +135,9 @@ type RuleChainCtx struct {
 	// relationCache 基于传入节点和关系类型缓存传出节点列表，显著提高频繁访问路径的路由性能
 	relationCache map[RelationCache][]types.NodeCtx
 
-	// joinAncestorsCache 每个 join 的前驱->祖先 join 列表，随拓扑版本失效。
+	// ancestorChainCache 每个 join 的前驱->前驱自身及祖先链，随拓扑版本失效。
 	// 每条消息到达都会查询，遍历结果只随拓扑变化，缓存避免重复计算。
-	joinAncestorsCache map[string]joinAncestorsEntry
+	ancestorChainCache map[string]ancestorChainEntry
 
 	// topologyVersion 每次 reload 拓扑替换（copyUnsafe）时递增。GetNextNodes 在锁外
 	// 计算缓存，写回前必须核对版本：窗口内发生 reload 时旧节点已被销毁，
@@ -449,50 +449,49 @@ func (rc *RuleChainCtx) GetParentNodeIds(id types.RuleNodeId) ([]types.RuleNodeI
 	return nodeIds, ok
 }
 
-// nodeTypeJoin join 组件的类型标识，用于识别 join 下游前驱
+// nodeTypeJoin join 组件的类型标识
 const nodeTypeJoin = "join"
 
-// joinAncestorsEntry joinAncestorsCache 的缓存项，版本不一致视为失效
-type joinAncestorsEntry struct {
-	version   uint64
-	ancestors map[string][]string
+// ancestorChainEntry ancestorChainCache 的缓存项，版本不一致视为失效
+type ancestorChainEntry struct {
+	version uint64
+	chains  map[string][]string
 }
 
-// JoinAncestors 返回 join 各前驱节点祖先链上的 join 节点列表。
-// join 吞入消息后择机再发出，其下游前驱何时送达不受分支计数约束，
-// LCA 排空信号无法证明这类前驱不会再送达，兜底放行判定需要该列表。
-// 计算须在锁外进行：joinAncestorsOf 内部会重复获取读锁。
-func (rc *RuleChainCtx) JoinAncestors(joinNodeId string, parentIds map[string]struct{}) map[string][]string {
+// ancestorChains 返回 join 各前驱自身及其祖先链上的全部节点。
+// 经 TellCollect 汇合的节点（不限于 join 组件）收齐消息后择机再发出，其下游前驱
+// 何时送达不受分支计数约束，LCA 排空信号无法证明这类前驱不会再送达，兜底放行
+// 判定要沿这条链逐一核对，前驱自身和任何祖先都不能预先筛掉。
+// 计算须在锁外进行：ancestorChainOf 内部会重复获取读锁。
+func (rc *RuleChainCtx) ancestorChains(joinNodeId string, parentIds map[string]struct{}) map[string][]string {
 	rc.RLock()
-	if entry, ok := rc.joinAncestorsCache[joinNodeId]; ok && entry.version == rc.topologyVersion {
+	if entry, ok := rc.ancestorChainCache[joinNodeId]; ok && entry.version == rc.topologyVersion {
 		rc.RUnlock()
-		return entry.ancestors
+		return entry.chains
 	}
 	topologyVersion := rc.topologyVersion
 	rc.RUnlock()
 
 	result := make(map[string][]string, len(parentIds))
 	for id := range parentIds {
-		if ancestors := rc.joinAncestorsOf(types.RuleNodeId{Id: id, Type: types.NODE}); len(ancestors) > 0 {
-			result[id] = ancestors
-		}
+		result[id] = rc.ancestorChainOf(types.RuleNodeId{Id: id, Type: types.NODE})
 	}
 
 	rc.Lock()
-	if rc.joinAncestorsCache == nil {
-		rc.joinAncestorsCache = make(map[string]joinAncestorsEntry)
+	if rc.ancestorChainCache == nil {
+		rc.ancestorChainCache = make(map[string]ancestorChainEntry)
 	}
 	// 版本不一致说明计算期间发生了 reload，放弃写回，下次重算
 	if rc.topologyVersion == topologyVersion {
-		rc.joinAncestorsCache[joinNodeId] = joinAncestorsEntry{version: topologyVersion, ancestors: result}
+		rc.ancestorChainCache[joinNodeId] = ancestorChainEntry{version: topologyVersion, chains: result}
 	}
 	rc.Unlock()
 	return result
 }
 
-// joinAncestorsOf 沿父节点链向上收集 join 类型节点
-func (rc *RuleChainCtx) joinAncestorsOf(id types.RuleNodeId) []string {
-	var joins []string
+// ancestorChainOf 返回节点自身及其祖先链上的全部节点，自身在首位
+func (rc *RuleChainCtx) ancestorChainOf(id types.RuleNodeId) []string {
+	chain := []string{id.Id}
 	visited := map[types.RuleNodeId]bool{id: true}
 	queue := []types.RuleNodeId{id}
 	for len(queue) > 0 {
@@ -507,13 +506,32 @@ func (rc *RuleChainCtx) joinAncestorsOf(id types.RuleNodeId) []string {
 				continue
 			}
 			visited[p] = true
-			if nodeCtx, found := rc.GetNodeById(p); found && nodeCtx.Type() == nodeTypeJoin {
-				joins = append(joins, p.Id)
-			}
+			chain = append(chain, p.Id)
 			queue = append(queue, p)
 		}
 	}
-	return joins
+	return chain
+}
+
+// JoinAncestors 返回 join 各前驱节点祖先链上的 join 节点列表。
+// 引擎的放行判定已改用 ancestorChains 在运行时识别汇合节点，本方法仅为
+// 外部调用方保留。
+func (rc *RuleChainCtx) JoinAncestors(joinNodeId string, parentIds map[string]struct{}) map[string][]string {
+	chains := rc.ancestorChains(joinNodeId, parentIds)
+	result := make(map[string][]string, len(chains))
+	for id, chain := range chains {
+		var joins []string
+		// 首位是前驱自身，不在祖先之列
+		for _, nodeId := range chain[1:] {
+			if nodeCtx, found := rc.GetNodeById(types.RuleNodeId{Id: nodeId, Type: types.NODE}); found && nodeCtx.Type() == nodeTypeJoin {
+				joins = append(joins, nodeId)
+			}
+		}
+		if len(joins) > 0 {
+			result[id] = joins
+		}
+	}
+	return result
 }
 
 // Statuses returns the connection status of chain nodes and metadata-declared endpoints.

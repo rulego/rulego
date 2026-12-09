@@ -12,6 +12,7 @@ import (
 
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/test/assert"
+	"github.com/rulego/rulego/utils/maps"
 	"github.com/rulego/rulego/utils/pool"
 )
 
@@ -846,7 +847,7 @@ func twoLevelJoinDsl(chainId string) string {
 }
 
 // TestJoinNestedCompletionWaitsContinuation 两级 join：外层 join 由最后一条边的
-// 到达触发，此刻续流尚未发出而祖先计数已经归零，链完成回调不得随之触发
+// 到达触发，此后内层 join 的续流及其尾部节点尚在途，链完成回调不得早于尾部节点触发
 func TestJoinNestedCompletionWaitsContinuation(t *testing.T) {
 	e, err := New("join_nested_completion_test", []byte(twoLevelJoinDsl("join_nested_completion_test")),
 		WithConfig(NewConfig(types.WithDefaultPool())))
@@ -864,8 +865,8 @@ func TestJoinNestedCompletionWaitsContinuation(t *testing.T) {
 }
 
 // TestJoinNestedCompletionWaitsFanOutContinuation 内层 join 的续流扇出到外层 join
-// 与旁路叶子：叶子先完成，续流的完成传播停在还有边未结清的祖先上并置位
-// settlePending；最后一条边结清时外层 join 才触发，链完成回调同样不得随之触发
+// 与旁路叶子：叶子先完成，外层 join 要等慢支到达才触发；链完成回调不得早于尾部
+// 节点触发
 //
 //	fork → A → J1 → M ──→ J2 → end
 //	fork │           └→ L(300ms) ↑
@@ -1208,4 +1209,623 @@ func TestJoinNestedCompletionHighVolume(t *testing.T) {
 	wg.Wait()
 	assert.True(t, atomic.LoadInt32(&hangs) == 0, "同步等待挂死 %d 次", atomic.LoadInt32(&hangs))
 	assert.True(t, atomic.LoadInt32(&early) == 0, "同步等待早于尾部节点返回 %d 次", atomic.LoadInt32(&early))
+}
+
+// jsSourceNode 即时节点，输出以节点 id 为内容的消息，join 合并结果按 id 可辨来源
+func jsSourceNode(id string) string {
+	return fmt.Sprintf(`{"id":%q,"type":"jsTransform","configuration":{"jsScript":"msg='%s'; return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}`, id, id)
+}
+
+// buildJoinTestDsl 拼接测试链 DSL，conns 为 from/to/relation 三元组
+func buildJoinTestDsl(chainId string, nodes []string, conns [][3]string) string {
+	connList := make([]string, 0, len(conns))
+	for _, c := range conns {
+		connList = append(connList, fmt.Sprintf(`{"fromId":%q,"toId":%q,"type":%q}`, c[0], c[1], c[2]))
+	}
+	return fmt.Sprintf(`{"ruleChain":{"id":%q},"metadata":{"nodes":[%s],"connections":[%s]}}`,
+		chainId, strings.Join(nodes, ","), strings.Join(connList, ","))
+}
+
+// testCollectNodeConfig testCollectNode 配置
+type testCollectNodeConfig struct {
+	// WorkMs 收齐前驱消息后业务处理的耗时（毫秒）
+	WorkMs int `json:"workMs"`
+	// Fail 业务处理失败，走 Failure 且不向 Success 下游续流
+	Fail bool `json:"fail"`
+	// Panic 收齐后业务处理 panic，不再续流
+	Panic bool `json:"panic"`
+	// TellInCallback 不在 OnMsg 里等待，直接在汇合回调里 tell 下游
+	TellInCallback bool `json:"tellInCallback"`
+	// PanicInCallback 不在 OnMsg 里等待，汇合回调直接 panic
+	PanicInCallback bool `json:"panicInCallback"`
+	// SilentOnCancel 等待汇合时上下文被取消则直接返回，不 tell
+	SilentOnCancel bool `json:"silentOnCancel"`
+}
+
+// testCollectNode 自定义汇合组件：经 TellCollect 收齐前驱消息，先做一段业务处理
+// 再把结果发往下游；非首条到达的上下文直接返回
+type testCollectNode struct {
+	Config testCollectNodeConfig
+}
+
+func (*testCollectNode) Type() string    { return "test/collect" }
+func (*testCollectNode) New() types.Node { return &testCollectNode{} }
+func (x *testCollectNode) Init(_ types.Config, configuration types.Configuration) error {
+	return maps.Map2Struct(configuration, &x.Config)
+}
+func (*testCollectNode) Destroy() {}
+
+func (x *testCollectNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
+	result := types.NewMsg(0, "COLLECT_RESULT", types.TEXT, msg.Metadata, ctx.GetSelfId())
+	if x.Config.PanicInCallback {
+		ctx.TellCollect(msg, func([]types.WrapperMsg) { panic("collect callback panicked") })
+		return
+	}
+	if x.Config.TellInCallback {
+		ctx.TellCollect(msg, func([]types.WrapperMsg) { ctx.TellSuccess(result) })
+		return
+	}
+	c := make(chan struct{}, 1)
+	if !ctx.TellCollect(msg, func([]types.WrapperMsg) { c <- struct{}{} }) {
+		return
+	}
+	// 汇合等待限 1s，前驱全部送达时不触发
+	timeoutCtx, cancel := context.WithTimeout(ctx.GetContext(), time.Second)
+	defer cancel()
+	select {
+	case <-timeoutCtx.Done():
+		if x.Config.SilentOnCancel && ctx.GetContext().Err() != nil {
+			return
+		}
+		ctx.TellFailure(msg, timeoutCtx.Err())
+		return
+	case <-c:
+	}
+	if x.Config.Panic {
+		panic("business panicked")
+	}
+	time.Sleep(time.Duration(x.Config.WorkMs) * time.Millisecond)
+	if x.Config.Fail {
+		ctx.TellFailure(msg, fmt.Errorf("business failed"))
+		return
+	}
+	ctx.TellSuccess(result)
+}
+
+// TestJoinWaitsCustomCollectPredecessor 自定义汇合组件作为前驱时的提前放行回归：
+// 它收齐前驱后仍在处理（续流在途），另一支路先到时下游 join 不得放行，
+// 否则它的结果到达后被丢弃。
+//
+//	fork → fast(100ms) → C ─────────┐
+//	fork → C              ↑         │ C 收齐后业务处理 200ms
+//	fork → other(150ms) → otherOut → J2 → end
+func TestJoinWaitsCustomCollectPredecessor(t *testing.T) {
+	_ = Registry.Register(&testCollectNode{})
+	const chainId = "join_custom_collect_pred_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		`{"id":"fast","type":"delay","configuration":{"delayMs":"100"}}`,
+		`{"id":"other","type":"delay","configuration":{"delayMs":"150"}}`,
+		jsSourceNode("otherOut"),
+		`{"id":"C","type":"test/collect","configuration":{"workMs":200}}`,
+		`{"id":"J2","type":"join","configuration":{"mergeToMap":true}}`,
+		jsSourceNode("end"),
+	}, [][3]string{
+		{"fork", "fast", "Success"}, {"fork", "C", "Success"}, {"fork", "other", "Success"},
+		{"fast", "C", "Success"},
+		{"other", "otherOut", "Success"},
+		{"otherOut", "J2", "Success"}, {"C", "J2", "Success"},
+		{"J2", "end", "Success"},
+	})
+
+	rec := runJoinBranchChain(t, chainId, []byte(dsl), 2*time.Second)
+
+	merged := parseMergeMap(t, rec.output("J2"))
+	assert.True(t, merged["C"] == "C", "J2 合并结果应含自定义汇合组件的输出，实际 %v", merged)
+	assert.True(t, merged["otherOut"] == "otherOut", "J2 合并结果应含 otherOut，实际 %v", merged)
+	endAt, ok := rec.elapsed("end")
+	assert.True(t, ok, "end 应执行")
+	assert.True(t, endAt >= 300*time.Millisecond, "end 应在 C 处理完成之后执行，实际 %v", endAt)
+}
+
+// TestJoinWaitsCustomCollectAncestor 自定义汇合组件在前驱祖先链上的提前放行回归：
+// 前驱 M 看似普通节点，但它上游的汇合续流在途时，下游 join 不得把 M
+// 当作条件分支未执行而放行。
+//
+//	fork → A → C ──→ M ──┐
+//	fork → C      ↑      │ C 收齐后业务处理 200ms，其余即时
+//	fork → B ───────────→ J2 → end
+func TestJoinWaitsCustomCollectAncestor(t *testing.T) {
+	_ = Registry.Register(&testCollectNode{})
+	const chainId = "join_custom_collect_ancestor_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		jsSourceNode("A"),
+		`{"id":"C","type":"test/collect","configuration":{"workMs":200}}`,
+		jsSourceNode("M"),
+		jsSourceNode("B"),
+		`{"id":"J2","type":"join","configuration":{"mergeToMap":true}}`,
+		jsSourceNode("end"),
+	}, [][3]string{
+		{"fork", "A", "Success"}, {"fork", "C", "Success"}, {"fork", "B", "Success"},
+		{"A", "C", "Success"},
+		{"C", "M", "Success"},
+		{"M", "J2", "Success"}, {"B", "J2", "Success"},
+		{"J2", "end", "Success"},
+	})
+
+	rec := runJoinBranchChain(t, chainId, []byte(dsl), 2*time.Second)
+
+	merged := parseMergeMap(t, rec.output("J2"))
+	assert.True(t, merged["M"] == "M", "J2 合并结果应含 M，实际 %v", merged)
+	assert.True(t, merged["B"] == "B", "J2 合并结果应含 B，实际 %v", merged)
+}
+
+// TestJoinCustomCollectFailureReleasesDownstream 自定义汇合组件处理失败、不向
+// Success 下游续流：下游 join 须在它的子树排空时按排空兜底放行，不能等到自身超时。
+//
+//	fork → C ──Failure（无边）   C 收齐后业务处理 200ms 失败
+//	fork → other(100ms) → otherOut → J2(timeout=1) → end
+func TestJoinCustomCollectFailureReleasesDownstream(t *testing.T) {
+	_ = Registry.Register(&testCollectNode{})
+	const chainId = "join_custom_collect_failure_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		`{"id":"C","type":"test/collect","configuration":{"workMs":200,"fail":true}}`,
+		`{"id":"other","type":"delay","configuration":{"delayMs":"100"}}`,
+		jsSourceNode("otherOut"),
+		`{"id":"J2","type":"join","configuration":{"mergeToMap":true,"timeout":1}}`,
+		jsSourceNode("end"),
+	}, [][3]string{
+		{"fork", "C", "Success"}, {"fork", "other", "Success"},
+		{"other", "otherOut", "Success"},
+		{"otherOut", "J2", "Success"},
+		{"J2", "end", "Success"},
+	})
+
+	rec := runJoinBranchChain(t, chainId, []byte(dsl), 2*time.Second)
+
+	endAt, ok := rec.elapsed("end")
+	assert.True(t, ok, "J2 应在 C 排空后放行，end 应执行")
+	assert.True(t, endAt < time.Second, "end 不应等到 J2 超时，实际 %v", endAt)
+	merged := parseMergeMap(t, rec.output("J2"))
+	assert.True(t, merged["otherOut"] == "otherOut", "J2 合并结果应含 otherOut，实际 %v", merged)
+	_, hasC := merged["C"]
+	assert.False(t, hasC, "失败的汇合组件不应出现在 J2 合并结果中，实际 %v", merged)
+}
+
+// TestJoinNestedFastBranchesNotReleasedEarly 内置 join 两级嵌套、各支路耗时相当：
+// 内层 join 刚触发、续流尚在途，外层 join 的另一支路已到，
+// 外层 join 不得只合并先到的一支。
+// 异步与同步等待两种发送方式各跑一批。
+//
+//	fork → A → J1 ──┐
+//	fork → J1      │  全部即时
+//	fork → B ─────→ J2 → end
+func TestJoinNestedFastBranchesNotReleasedEarly(t *testing.T) {
+	const chainId = "join_nested_fast_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		jsSourceNode("A"),
+		`{"id":"J1","type":"join"}`,
+		jsSourceNode("B"),
+		`{"id":"J2","type":"join","configuration":{"mergeToMap":true}}`,
+		jsSourceNode("end"),
+	}, [][3]string{
+		{"fork", "A", "Success"}, {"fork", "J1", "Success"}, {"fork", "B", "Success"},
+		{"A", "J1", "Success"},
+		{"J1", "J2", "Success"}, {"B", "J2", "Success"},
+		{"J2", "end", "Success"},
+	})
+	e, err := New(chainId, []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del(chainId)
+
+	// 单条消息的分支先后由协程池调度决定，靠批量暴露
+	const total = 50
+	var lost int
+	check := func(i int, rec *joinBranchRecorder) {
+		merged := parseMergeMap(t, rec.output("J2"))
+		_, hasJ1 := merged["J1"]
+		_, hasB := merged["B"]
+		if !hasJ1 || !hasB {
+			lost++
+			if lost <= 3 {
+				t.Logf("第 %d 条消息 J2 合并结果缺支：%v", i, merged)
+			}
+		}
+	}
+	for i := 0; i < total; i++ {
+		rec := newJoinBranchRecorder()
+		completed := make(chan struct{})
+		e.OnMsg(types.NewMsg(0, "T", types.JSON, nil, "{}"),
+			types.WithOnNodeCompleted(rec.onComplete),
+			types.WithOnRuleChainCompleted(func(types.RuleContext, types.RuleChainRunSnapshot) { close(completed) }))
+		select {
+		case <-completed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("第 %d 条消息未完成", i)
+		}
+		check(i, rec)
+	}
+
+	// 同步等待下单子节点跳转内联执行，续流在途的窗口形态不同
+	for i := 0; i < total; i++ {
+		rec := newJoinBranchRecorder()
+		tail := newJoinCompletionRecorder("end")
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			e.OnMsgAndWait(types.NewMsg(0, "T", types.JSON, nil, "{}"),
+				types.WithOnNodeCompleted(rec.onComplete),
+				types.WithOnEnd(tail.onEnd))
+		}()
+		select {
+		case <-returned:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("第 %d 条消息同步等待未返回", i)
+		}
+		check(i, rec)
+		tail.mu.Lock()
+		_, tailDone := tail.done["end"]
+		tail.mu.Unlock()
+		assert.True(t, tailDone, "第 %d 条消息同步等待早于尾部节点返回", i)
+	}
+	assert.True(t, lost == 0, "%d/%d 条消息 J2 丢失分支", lost, total*2)
+}
+
+// TestJoinCustomCollectInSubChain 子链内的自定义汇合组件配合快支路：子链有独立的
+// 观察者，规则须同样成立，否则 flow 节点汇总到的子链尾部结果缺支
+//
+//	flow(join_custom_collect_sub) → out
+//	  子链：fork → A → C ──→ M ──┐
+//	        fork → C      ↑     │ C 收齐后业务处理 50ms，其余即时
+//	        fork → B ──────────→ J2 → tailSub
+func TestJoinCustomCollectInSubChain(t *testing.T) {
+	_ = Registry.Register(&testCollectNode{})
+	sub := buildJoinTestDsl("join_custom_collect_sub", []string{
+		`{"id":"fork","type":"fork"}`,
+		jsSourceNode("A"),
+		`{"id":"C","type":"test/collect","configuration":{"workMs":50}}`,
+		jsSourceNode("M"),
+		jsSourceNode("B"),
+		`{"id":"J2","type":"join","configuration":{"mergeToMap":true}}`,
+		`{"id":"tailSub","type":"jsTransform","configuration":{"jsScript":"msg=JSON.stringify(msg); return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}`,
+	}, [][3]string{
+		{"fork", "A", "Success"}, {"fork", "C", "Success"}, {"fork", "B", "Success"},
+		{"A", "C", "Success"},
+		{"C", "M", "Success"},
+		{"M", "J2", "Success"}, {"B", "J2", "Success"},
+		{"J2", "tailSub", "Success"},
+	})
+	config := NewConfig(types.WithDefaultPool())
+	_, err := New("join_custom_collect_sub", []byte(sub), WithConfig(config))
+	assert.Nil(t, err)
+	defer Del("join_custom_collect_sub")
+
+	dsl := `{"ruleChain":{"id":"join_custom_collect_flow_test"},"metadata":{"nodes":[
+	  {"id":"f","type":"flow","configuration":{"extend":false,"targetId":"join_custom_collect_sub"}},
+	  {"id":"out","type":"jsTransform","configuration":{"jsScript":"return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}
+	],"connections":[{"fromId":"f","toId":"out","type":"Success"}]}}`
+	rec := runJoinBranchChain(t, "join_custom_collect_flow_test", []byte(dsl), 2*time.Second)
+
+	var branches []struct {
+		Msg struct {
+			Data string `json:"data"`
+		} `json:"msg"`
+	}
+	assert.Nil(t, json.Unmarshal([]byte(rec.output("out")), &branches))
+	assert.True(t, len(branches) == 1, "flow 输出应只含子链尾部一个分支，实际 %s", rec.output("out"))
+	data := ""
+	if len(branches) == 1 {
+		data = branches[0].Msg.Data
+	}
+	assert.True(t, strings.Contains(data, `"M":"M"`) && strings.Contains(data, `"B":"B"`),
+		"子链 J2 的合并结果须含 M 与 B，实际 %s", data)
+}
+
+// TestForLoopBodyCustomCollect 循环体内自定义汇合组件配合快支路：每轮的观察者独立，
+// 每轮的合并结果都须集齐
+//
+//	for(1..3, mode=1) → bodyFork → A → C ──→ J2 → tail
+//	                             bodyFork → C  ↑ ↑    C 收齐后业务处理 20ms
+//	                             bodyFork → B ──┘      for → out
+func TestForLoopBodyCustomCollect(t *testing.T) {
+	_ = Registry.Register(&testCollectNode{})
+	pass := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"type":"jsTransform","configuration":{"jsScript":"return {'msg':msg,'metadata':metadata,'msgType':msgType,'dataType':dataType};"}}`, id)
+	}
+	dsl := buildJoinTestDsl("join_loop_custom_collect_test", []string{
+		`{"id":"forNode","type":"for","configuration":{"range":"1..3","do":"bodyFork","mode":1}}`,
+		`{"id":"bodyFork","type":"fork"}`,
+		jsSourceNode("A"),
+		`{"id":"C","type":"test/collect","configuration":{"workMs":20}}`,
+		jsSourceNode("B"),
+		`{"id":"J2","type":"join","configuration":{"mergeToMap":true,"timeout":5}}`,
+		pass("tail"),
+		pass("out"),
+	}, [][3]string{
+		{"bodyFork", "A", "Success"}, {"bodyFork", "C", "Success"}, {"bodyFork", "B", "Success"},
+		{"A", "C", "Success"},
+		{"C", "J2", "Success"}, {"B", "J2", "Success"},
+		{"J2", "tail", "Success"},
+		{"forNode", "out", "Success"},
+	})
+
+	mergedList, _ := runLoopJoinChain(t, "join_loop_custom_collect_test", dsl)
+	assert.True(t, len(mergedList) == 3, "三轮迭代应各产出一次合并，实际 %d 次：%v", len(mergedList), mergedList)
+	for i, m := range mergedList {
+		assert.True(t, m["C"] == "C" && m["B"] == "B", "第 %d 轮合并须集齐 C 与 B，实际 %v", i, m)
+	}
+}
+
+// TestJoinCustomCollectPanicsAfterCollect 自定义汇合组件收齐后 panic、不再续流：
+// 它登记的汇合须随之结清，链完成回调才能触发；异常收尾不得多扣父计数
+//
+//	fork → A → C ──(panic)    C 单前驱，首条到达即触发，收齐后 panic
+//	fork → B(100ms) → end
+func TestJoinCustomCollectPanicsAfterCollect(t *testing.T) {
+	_ = Registry.Register(&testCollectNode{})
+	const chainId = "join_custom_collect_panic_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		jsSourceNode("A"),
+		`{"id":"C","type":"test/collect","configuration":{"panic":true}}`,
+		`{"id":"B","type":"delay","configuration":{"delayMs":"100"}}`,
+		`{"id":"end","type":"end"}`,
+	}, [][3]string{
+		{"fork", "A", "Success"}, {"fork", "B", "Success"},
+		{"A", "C", "Success"},
+		{"B", "end", "Success"},
+	})
+	e, err := New(chainId, []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del(chainId)
+
+	rec := newJoinCompletionRecorder("end")
+	runJoinCompletionChain(t, e, types.NewMsg(0, "T", types.JSON, nil, "{}"), rec, false)
+	rec.assertCompletedAfterTails(t)
+}
+
+// TestJoinCustomCollectTellsInCallback 自定义汇合组件直接在汇合回调里 tell 下游：
+// 单前驱汇合首条到达即触发，同步等待模式下这段续流内联执行、在回调返回前就跑完。
+// 汇合的登记须先于触发，回调须在观察者锁外执行，否则结清丢失或重入死锁
+//
+//	fork → A → C ──→ endC    C 单前驱，回调里直接 tell
+//	fork → B(100ms) → endB
+func TestJoinCustomCollectTellsInCallback(t *testing.T) {
+	_ = Registry.Register(&testCollectNode{})
+	const chainId = "join_custom_collect_callback_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		jsSourceNode("A"),
+		`{"id":"C","type":"test/collect","configuration":{"tellInCallback":true}}`,
+		`{"id":"endC","type":"end"}`,
+		`{"id":"B","type":"delay","configuration":{"delayMs":"100"}}`,
+		`{"id":"endB","type":"end"}`,
+	}, [][3]string{
+		{"fork", "A", "Success"}, {"fork", "B", "Success"},
+		{"A", "C", "Success"},
+		{"C", "endC", "Success"},
+		{"B", "endB", "Success"},
+	})
+	e, err := New(chainId, []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del(chainId)
+
+	// 不设 OnEnd，尾部的结清同步发生
+	for i := 0; i < 20; i++ {
+		rec := newJoinBranchRecorder()
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			e.OnMsgAndWait(types.NewMsg(0, "T", types.JSON, nil, "{}"), types.WithOnNodeCompleted(rec.onComplete))
+		}()
+		select {
+		case <-returned:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("第 %d 条消息同步等待未返回", i)
+		}
+		_, endC := rec.elapsed("endC")
+		_, endB := rec.elapsed("endB")
+		assert.True(t, endC && endB, "第 %d 条消息同步等待返回时尾部节点未全部执行：endC=%v endB=%v", i, endC, endB)
+	}
+}
+
+// TestJoinCustomCollectSilentOnCancel 自定义汇合组件等待前驱期间上下文被取消
+// （引擎停机）而直接返回、不 tell：它登记的汇合须随之结清，其余分支排空后
+// 链完成回调才能触发
+//
+//	fork → A(150ms) → C        C 等 A；停机取消上下文后 C 直接返回
+//	fork → C
+//	fork → B(50ms) → end
+func TestJoinCustomCollectSilentOnCancel(t *testing.T) {
+	_ = Registry.Register(&testCollectNode{})
+	const chainId = "join_custom_collect_cancel_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		`{"id":"A","type":"delay","configuration":{"delayMs":"150"}}`,
+		`{"id":"C","type":"test/collect","configuration":{"silentOnCancel":true}}`,
+		`{"id":"B","type":"delay","configuration":{"delayMs":"50"}}`,
+		`{"id":"end","type":"end"}`,
+	}, [][3]string{
+		{"fork", "A", "Success"}, {"fork", "C", "Success"}, {"fork", "B", "Success"},
+		{"A", "C", "Success"},
+		{"B", "end", "Success"},
+	})
+	e, err := New(chainId, []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del(chainId)
+
+	completed := make(chan struct{})
+	e.OnMsg(types.NewMsg(0, "T", types.JSON, nil, "{}"),
+		types.WithOnRuleChainCompleted(func(types.RuleContext, types.RuleChainRunSnapshot) { close(completed) }))
+
+	// 优雅等待 50ms 后强制取消：此刻 C 在等 A
+	time.Sleep(30 * time.Millisecond)
+	stopCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	e.Stop(stopCtx)
+
+	select {
+	case <-completed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("链完成回调未触发")
+	}
+}
+
+// TestJoinFastBranchesHighVolume 各支路即时的多级 join：汇合触发后立即续流、立即
+// 排空，开边与关边高度并发。批量并发下同步等待不得挂死、不得早于尾部节点返回，
+// 合并结果不得缺支
+//
+//	fork → A → J1 ──┐
+//	fork → J1       │
+//	fork → B → J2 ──┼→ J3 → end
+//	fork → J2       │
+//	fork → C ───────┘
+func TestJoinFastBranchesHighVolume(t *testing.T) {
+	const chainId = "join_fast_high_volume_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		jsSourceNode("A"),
+		`{"id":"J1","type":"join"}`,
+		jsSourceNode("B"),
+		`{"id":"J2","type":"join"}`,
+		jsSourceNode("C"),
+		`{"id":"J3","type":"join","configuration":{"mergeToMap":true}}`,
+		jsSourceNode("end"),
+	}, [][3]string{
+		{"fork", "A", "Success"}, {"fork", "J1", "Success"},
+		{"fork", "B", "Success"}, {"fork", "J2", "Success"},
+		{"fork", "C", "Success"},
+		{"A", "J1", "Success"}, {"B", "J2", "Success"},
+		{"J1", "J3", "Success"}, {"J2", "J3", "Success"}, {"C", "J3", "Success"},
+		{"J3", "end", "Success"},
+	})
+	e, err := New(chainId, []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del(chainId)
+
+	var hangs, early, lost int32
+	var wg sync.WaitGroup
+	workers := 8
+	perWorker := 50
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				rec := newJoinCompletionRecorder("end")
+				outs := newJoinBranchRecorder()
+				returned := make(chan struct{})
+				go func() {
+					defer close(returned)
+					e.OnMsgAndWait(types.NewMsg(0, "T", types.JSON, nil, "{}"),
+						types.WithOnEnd(rec.onEnd),
+						types.WithOnNodeCompleted(outs.onComplete))
+				}()
+				select {
+				case <-returned:
+					rec.mu.Lock()
+					done := len(rec.done)
+					rec.mu.Unlock()
+					if done == 0 {
+						atomic.AddInt32(&early, 1)
+					}
+					var merged map[string]interface{}
+					if json.Unmarshal([]byte(outs.output("J3")), &merged) != nil {
+						atomic.AddInt32(&lost, 1)
+					} else {
+						if _, ok := merged["J1"]; !ok {
+							atomic.AddInt32(&lost, 1)
+						}
+						if _, ok := merged["J2"]; !ok {
+							atomic.AddInt32(&lost, 1)
+						}
+						if merged["C"] != "C" {
+							atomic.AddInt32(&lost, 1)
+						}
+					}
+				case <-time.After(5 * time.Second):
+					atomic.AddInt32(&hangs, 1)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	assert.True(t, atomic.LoadInt32(&hangs) == 0, "同步等待挂死 %d 次", atomic.LoadInt32(&hangs))
+	assert.True(t, atomic.LoadInt32(&early) == 0, "同步等待早于尾部节点返回 %d 次", atomic.LoadInt32(&early))
+	assert.True(t, atomic.LoadInt32(&lost) == 0, "J3 合并结果缺支 %d 次", atomic.LoadInt32(&lost))
+}
+
+// testTellThenPanic 续流已发出后 panic 的普通节点
+type testTellThenPanic struct{}
+
+func (*testTellThenPanic) Type() string                                 { return "test/tell-then-panic" }
+func (*testTellThenPanic) New() types.Node                              { return &testTellThenPanic{} }
+func (*testTellThenPanic) Init(types.Config, types.Configuration) error { return nil }
+func (*testTellThenPanic) Destroy()                                     {}
+
+func (*testTellThenPanic) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
+	ctx.TellSuccess(msg)
+	panic("panicked after tell")
+}
+
+// TestNodePanicsAfterTellNoEarlyCompletion 节点把续流发出去之后 panic：
+// 在途子节点尚未跑完，异常收尾不得把本条边多结清一次，链完成回调须等慢尾部
+//
+//	fork → P(tell 后 panic) ──→ slow(300ms)   P 派发后立即 panic
+//	fork → B(50ms) ──→ bTail
+func TestNodePanicsAfterTellNoEarlyCompletion(t *testing.T) {
+	_ = Registry.Register(&testTellThenPanic{})
+	const chainId = "panic_after_tell_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		`{"id":"P","type":"test/tell-then-panic"}`,
+		jsSourceNode("slow"),
+		`{"id":"B","type":"delay","configuration":{"delayMs":"50"}}`,
+		jsSourceNode("bTail"),
+	}, [][3]string{
+		{"fork", "P", "Success"}, {"fork", "B", "Success"},
+		{"P", "slow", "Success"},
+		{"B", "bTail", "Success"},
+	})
+	e, err := New(chainId, []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del(chainId)
+
+	rec := newJoinCompletionRecorder("slow", "bTail")
+	runJoinCompletionChain(t, e, types.NewMsg(0, "T", types.JSON, nil, "{}"), rec, false)
+	rec.assertCompletedAfterTails(t)
+}
+
+// TestJoinCollectCallbackPanicNoHang 汇合回调 panic：多前驱汇合的回调在后到的
+// 前驱上下文上执行，panic 落不到 owner 头上，owner 刚被触发打开的边必须就地收尾，
+// 否则祖先计数永不归零，链完成回调永远不触发
+//
+//	fork → A ──→ C        C 两前驱，汇合回调直接 panic 后 OnMsg 返回
+//	fork → C        ↑
+//	fork → B(50ms) ──→ end
+func TestJoinCollectCallbackPanicNoHang(t *testing.T) {
+	_ = Registry.Register(&testCollectNode{})
+	const chainId = "collect_callback_panic_test"
+	dsl := buildJoinTestDsl(chainId, []string{
+		`{"id":"fork","type":"fork"}`,
+		jsSourceNode("A"),
+		`{"id":"C","type":"test/collect","configuration":{"panicInCallback":true}}`,
+		`{"id":"B","type":"delay","configuration":{"delayMs":"50"}}`,
+		`{"id":"end","type":"end"}`,
+	}, [][3]string{
+		{"fork", "A", "Success"}, {"fork", "C", "Success"}, {"fork", "B", "Success"},
+		{"A", "C", "Success"},
+		{"B", "end", "Success"},
+	})
+	e, err := New(chainId, []byte(dsl), WithConfig(NewConfig(types.WithDefaultPool())))
+	assert.Nil(t, err)
+	defer Del(chainId)
+
+	rec := newJoinCompletionRecorder("end")
+	runJoinCompletionChain(t, e, types.NewMsg(0, "T", types.JSON, nil, "{}"), rec, false)
+	rec.assertCompletedAfterTails(t)
 }

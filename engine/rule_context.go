@@ -124,11 +124,11 @@ type ContextObserver struct {
 	firedJoins map[string]struct{}
 	// 是否注册过 join 完成事件，未注册时 executedNode 跳过加锁检查
 	hasJoinEvents int32
-	// activeJoins 续流未结清的 join 数。续流不计入祖先的 waitingCount（到达即结清），
-	// 祖先计数归零时续流可能尚未发出，完成回调须等它归零
+	// activeJoins 未结清的汇合数。汇合等待前驱期间所在分支已结清，祖先排空
+	// 不代表完成，完成回调须等它归零
 	activeJoins int32
-	// heldCompletions 因 activeJoins>0 暂扣的完成回调，归零时触发
-	heldCompletions []*DefaultRuleContext
+	// pendingCompletions 因 activeJoins>0 暂扣的完成回调，归零时复查
+	pendingCompletions map[*DefaultRuleContext]struct{}
 	sync.RWMutex
 }
 
@@ -145,11 +145,23 @@ const (
 )
 
 // addInMsg 记录到达 join 的消息并推进触发判定，首条消息同时完成回调注册。
+// owner 是首条到达的上下文，续流由它发出。
+func (c *ContextObserver) addInMsg(owner *DefaultRuleContext, joinNodeId, fromId, lcaNodeId string,
+	expectedFromIds map[string]struct{}, ancestorChains map[string][]string, msg types.RuleMsg, errStr string,
+	callback func([]types.WrapperMsg)) joinArrivalState {
+	item, msgList, ready, state := c.collect(owner, joinNodeId, fromId, lcaNodeId, expectedFromIds, ancestorChains, msg, errStr, callback)
+	if ready {
+		c.fire(item, msgList)
+	}
+	return state
+}
+
+// collect addInMsg 的锁内部分，返回待触发的汇合（ready 为 true 时）。
 // 注册必须在锁内完成：首条消息登记与注册之间若存在窗口，并发到达的第二条
 // 消息会因查不到完成事件而误判为"已触发"被丢弃。
-func (c *ContextObserver) addInMsg(joinNodeId, fromId, lcaNodeId string,
-	expectedFromIds map[string]struct{}, joinAncestors map[string][]string, msg types.RuleMsg, errStr string,
-	callback func([]types.WrapperMsg)) joinArrivalState {
+func (c *ContextObserver) collect(owner *DefaultRuleContext, joinNodeId, fromId, lcaNodeId string,
+	expectedFromIds map[string]struct{}, ancestorChains map[string][]string, msg types.RuleMsg, errStr string,
+	callback func([]types.WrapperMsg)) (item joinNodeCallback, msgList []types.WrapperMsg, ready bool, state joinArrivalState) {
 	c.Lock()
 	defer c.Unlock()
 	if c.nodeInMsgList == nil {
@@ -161,7 +173,7 @@ func (c *ContextObserver) addInMsg(joinNodeId, fromId, lcaNodeId string,
 	if _, registered := c.nodeDoneEvent[joinNodeId]; !registered {
 		if _, hasList := c.nodeInMsgList[joinNodeId]; hasList {
 			//列表已存在而完成事件已被消费：join 已触发过
-			return joinArrivalDropped
+			return item, nil, false, joinArrivalDropped
 		}
 	}
 	c.nodeInMsgList[joinNodeId] = append(c.nodeInMsgList[joinNodeId], types.WrapperMsg{
@@ -169,35 +181,30 @@ func (c *ContextObserver) addInMsg(joinNodeId, fromId, lcaNodeId string,
 		Err:    errStr,
 		NodeId: fromId,
 	})
-	item, registered := c.nodeDoneEvent[joinNodeId]
+	var registered bool
+	item, registered = c.nodeDoneEvent[joinNodeId]
 	if !registered {
 		item = joinNodeCallback{
 			lcaNodeId:       lcaNodeId,
 			joinNodeId:      joinNodeId,
 			expectedFromIds: expectedFromIds,
-			joinAncestors:   joinAncestors,
+			ancestorChains:  ancestorChains,
+			owner:           owner,
 			callback:        callback,
 		}
 		c.nodeDoneEvent[joinNodeId] = item
 		atomic.StoreInt32(&c.hasJoinEvents, 1)
+		// 登记须在锁内、先于触发：回调里同步 tell 的续流可能在本次调用返回前就跑完
+		atomic.StoreInt32(&owner.joinContinuation, 1)
+		c.activeJoins++
+		state = joinArrivalFirst
+	} else {
+		state = joinArrivalWaiting
 	}
 	if c.joinReady(joinNodeId, item) {
-		c.fireLocked(joinNodeId, item)
+		return item, c.consumeLocked(joinNodeId), true, state
 	}
-	if !registered {
-		return joinArrivalFirst
-	}
-	return joinArrivalWaiting
-}
-
-// getInMsgList retrieves the list of input messages for a specific join node.
-func (c *ContextObserver) getInMsgList(joinNodeId string) []types.WrapperMsg {
-	if c.nodeInMsgList == nil {
-		return nil
-	}
-	c.RLock()
-	defer c.RUnlock()
-	return c.nodeInMsgList[joinNodeId]
+	return item, nil, false, state
 }
 
 // checkNodesDone checks if all specified nodes have completed execution.
@@ -212,7 +219,7 @@ func (c *ContextObserver) checkNodesDone(nodeIds ...string) bool {
 
 // joinReady 判定 join 是否满足放行条件：
 //  1. 全部前驱已送达——不连入本节点的分支不参与等待；
-//  2. LCA 子树已排空，且未送达的前驱都不在其他 join 下游——
+//  2. LCA 子树已排空，且未送达的前驱自身及其祖先链上都没有仍可能续流的汇合节点——
 //     条件分支未执行的前驱靠这一条放行，不必等到超时。
 func (c *ContextObserver) joinReady(joinNodeId string, item joinNodeCallback) bool {
 	if len(item.expectedFromIds) > 0 && c.allExpectedDelivered(joinNodeId, item.expectedFromIds) {
@@ -226,8 +233,8 @@ func (c *ContextObserver) joinReady(joinNodeId string, item joinNodeCallback) bo
 		if _, ok := delivered[id]; ok {
 			continue
 		}
-		for _, ancestorJoin := range item.joinAncestors[id] {
-			if c.joinLive(ancestorJoin) {
+		for _, node := range item.ancestorChains[id] {
+			if c.joinLive(node) {
 				return false
 			}
 		}
@@ -235,20 +242,21 @@ func (c *ContextObserver) joinReady(joinNodeId string, item joinNodeCallback) bo
 	return true
 }
 
-// joinLive join 是否仍可能产生续流：已收到消息仍在等待触发，或已触发/已超时
-// 但子树（含超时后的 Failure 续流）尚未排空。续流对祖先计数不可见（到达即
-// 结清），子树排空前不能判死，executedNodes 即排空标记。从未收到消息的
-// join 说明其所在分支未执行，不会再向下游投递，不阻塞 LCA 排空兜底。
+// joinLive 节点是否仍可能产生汇合续流：本次执行里经 TellCollect 注册过完成事件
+// （不限于 join 组件），且尚未排空——仍在等待触发，或已触发/已超时但续流（含
+// 超时后的 Failure 续流）未跑完。未触发的汇合吞掉消息后不占祖先计数，它的续流
+// 何时发出不受分支计数约束，executedNodes 即它的排空标记，排空前不能当作
+// "所在分支未执行"。从未注册的节点不在汇合位置，不会再向下游投递，不阻塞
+// LCA 排空兜底。
 // 须持有写锁调用。
-func (c *ContextObserver) joinLive(joinNodeId string) bool {
-	if _, drained := c.executedNodes.Load(joinNodeId); drained {
+func (c *ContextObserver) joinLive(nodeId string) bool {
+	_, fired := c.firedJoins[nodeId]
+	_, pending := c.nodeDoneEvent[nodeId]
+	if !fired && !pending {
 		return false
 	}
-	if _, fired := c.firedJoins[joinNodeId]; fired {
-		return true
-	}
-	_, pending := c.nodeDoneEvent[joinNodeId]
-	return pending
+	_, drained := c.executedNodes.Load(nodeId)
+	return !drained
 }
 
 // allExpectedDelivered join 的前驱是否全部送达
@@ -292,21 +300,25 @@ func (c *ContextObserver) executedNode(nodeId string) {
 
 // checkAndTrigger checks for completed join nodes and triggers their callbacks.
 func (c *ContextObserver) checkAndTrigger() {
+	var ready []joinNodeCallback
+	var msgLists [][]types.WrapperMsg
 	c.Lock()
-	defer c.Unlock()
-
-	if c.nodeDoneEvent != nil {
-		for joinNodeId, item := range c.nodeDoneEvent {
-			if c.joinReady(joinNodeId, item) {
-				c.fireLocked(joinNodeId, item)
-			}
+	for joinNodeId, item := range c.nodeDoneEvent {
+		if c.joinReady(joinNodeId, item) {
+			ready = append(ready, item)
+			msgLists = append(msgLists, c.consumeLocked(joinNodeId))
 		}
+	}
+	c.Unlock()
+	for i, item := range ready {
+		c.fire(item, msgLists[i])
 	}
 }
 
-// fireLocked 触发 join 完成回调并消费完成事件，须持有写锁调用。
-// 回调在锁内同步执行。
-func (c *ContextObserver) fireLocked(joinNodeId string, item joinNodeCallback) {
+// consumeLocked 汇合触发：消费完成事件、标记已触发，返回收齐的消息。须持有写锁调用。
+// 标记与 settleArrival 的关边判断同锁互斥：触发后 owner 的父边要么保持打开、
+// 要么由 fire 重新打开，不会被到达结清关掉
+func (c *ContextObserver) consumeLocked(joinNodeId string) []types.WrapperMsg {
 	delete(c.nodeDoneEvent, joinNodeId)
 	if c.firedJoins == nil {
 		c.firedJoins = make(map[string]struct{})
@@ -316,37 +328,86 @@ func (c *ContextObserver) fireLocked(joinNodeId string, item joinNodeCallback) {
 	if msgList == nil {
 		msgList = []types.WrapperMsg{}
 	}
+	return msgList
+}
+
+// fire 汇合触发：打开 owner 到父节点的边（续流在途，祖先重新计入未完成），再执行
+// 回调。回调在锁外执行：组件在回调里同步 tell 下游时，续流可能同步完成并回到
+// 观察者触发其他汇合，锁内执行会重入死锁
+func (c *ContextObserver) fire(item joinNodeCallback, msgList []types.WrapperMsg) {
+	// 汇合已自行收尾（超时走 Failure）后前驱才到齐：没有等待方，也不再续流
+	if item.owner.sealed() {
+		return
+	}
+	// openEdge 打开成功时已向父节点登记在途
+	item.owner.openEdge()
+	defer func() {
+		// 回调 panic 不能把刚打开的边留在无人收尾的状态（祖先计数永不归零），
+		// 也不能破坏正在排空的其他分支：本汇合就此收尾
+		if e := recover(); e != nil {
+			item.owner.abandon()
+			if logger := item.owner.config.Logger; logger != nil {
+				logger.Errorf("node %s collect callback panic: %v", item.joinNodeId, e)
+			}
+		}
+	}()
 	item.callback(msgList)
 }
 
-// continuationStarted join 续流开始，activeJoins 加一
-func (c *ContextObserver) continuationStarted() {
+// settleArrival 汇合到达：消息已被收下，本分支到此结束，关闭 ctx 到父节点的边。
+// ctx 是已触发汇合的 owner 时边要保持打开：续流在途，祖先须继续计入未完成。
+// 是否已触发与关边在同一把锁内判定，向上结清放在锁外，沿途会回到本观察者触发
+// 其他汇合。
+func (c *ContextObserver) settleArrival(ctx *DefaultRuleContext, joinNodeId string) {
 	c.Lock()
-	c.activeJoins++
-	c.Unlock()
-}
-
-// holdCompletion 有 join 续流未结清时扣住完成回调，返回 true 表示已扣住
-func (c *ContextObserver) holdCompletion(ctx *DefaultRuleContext) bool {
-	c.Lock()
-	defer c.Unlock()
-	if c.activeJoins == 0 {
-		return false
+	settled := true
+	if atomic.LoadInt32(&ctx.joinContinuation) != 0 {
+		_, fired := c.firedJoins[joinNodeId]
+		settled = !fired
 	}
-	c.heldCompletions = append(c.heldCompletions, ctx)
-	return true
+	if settled {
+		settled = ctx.closeEdge()
+	}
+	c.Unlock()
+	if settled && ctx.parentRuleCtx != nil {
+		ctx.parentRuleCtx.childDone()
+	}
 }
 
-// continuationSettled join 续流结清，activeJoins 减一；归零时触发扣住的完成回调
+// completeSubtree 子树排空时触发完成回调。排空不等于完成：汇合节点等待前驱期间
+// 所在分支已结清，它仍可能续流，须等全部汇合结清。
+func (c *ContextObserver) completeSubtree(ctx *DefaultRuleContext) {
+	c.Lock()
+	held := c.activeJoins > 0
+	if held && atomic.LoadInt32(&ctx.completionDone) == 0 {
+		if c.pendingCompletions == nil {
+			c.pendingCompletions = make(map[*DefaultRuleContext]struct{})
+		}
+		c.pendingCompletions[ctx] = struct{}{}
+	}
+	c.Unlock()
+	if !held {
+		ctx.fireCompletion()
+	}
+}
+
+// continuationSettled 汇合结清，activeJoins 减一；归零时触发暂扣的完成回调。
+// 暂扣期间汇合触发会让子树重新进入在途，须确认此刻确实排空，未排空的等它
+// 下次排空时再触发
 func (c *ContextObserver) continuationSettled() {
 	c.Lock()
 	c.activeJoins--
-	var held []*DefaultRuleContext
+	var released []*DefaultRuleContext
 	if c.activeJoins <= 0 {
-		held, c.heldCompletions = c.heldCompletions, nil
+		for ctx := range c.pendingCompletions {
+			if ctx.drained() && atomic.CompareAndSwapInt32(&ctx.completionDone, 0, 1) {
+				released = append(released, ctx)
+			}
+		}
+		c.pendingCompletions = nil
 	}
 	c.Unlock()
-	for _, ctx := range held {
+	for _, ctx := range released {
 		ctx.onAllNodeCompleted()
 	}
 }
@@ -357,11 +418,13 @@ type joinNodeCallback struct {
 	joinNodeId string
 	//expectedFromIds join 的全部前驱节点，前驱到齐即放行，不再等待 LCA 子树排空
 	expectedFromIds map[string]struct{}
-	//joinAncestors 前驱节点 -> 其祖先链上的 join 节点列表。
-	//join 吞入消息后择机再发出，分支计数看不见这段续流；LCA 排空时若
-	//这些 join 仍可能产生续流，对应前驱不能按"条件分支未执行"提前放行
-	joinAncestors map[string][]string
-	callback      func([]types.WrapperMsg)
+	//ancestorChains 前驱节点 -> 前驱自身及其祖先链上的全部节点。
+	//汇合节点（不限于 join 组件）吞入消息后择机再发出，未触发期间不占分支计数；
+	//LCA 排空时若链上有汇合节点仍可能续流，对应前驱不能按"条件分支未执行"提前放行
+	ancestorChains map[string][]string
+	//owner 首条到达的上下文，续流由它发出；触发时重新打开它到父节点的边
+	owner    *DefaultRuleContext
+	callback func([]types.WrapperMsg)
 }
 
 // DefaultRuleContext is the default context for message processing in the rule engine.
@@ -382,16 +445,11 @@ type DefaultRuleContext struct {
 	pool types.Pool
 	// Callback function for when the rule chain branch processing ends.
 	onEnd types.OnEndFunc
-	// Count of child nodes that have not yet completed execution.
-	waitingCount int32
-	// joinArrivalSettled 标记本上下文到父节点的边已在 TellCollect 到达时提前
-	// 结清。本子树（join 续流）完成后的向上传递只能通知，不得再扣减父链计数
-	joinArrivalSettled int32
-	// settlePending 置 1 表示 join 续流的传播（完成，或到达下游 join）曾在本上下文因
-	// waitingCount>0 停下（有分支边未结清）。之后边结清路径把计数归零时据此补触发完成块。
-	// 没有它，续流传播与最后到达分支的结清交错时两条路径都不会触发完成回调：
-	// 传播侧停在计数>0，结清侧（childDoneWithoutCallback）按设计不触发完成
-	settlePending int32
+	// subtreeState 子树在途状态：高位为未完成子节点数，低两位为到父节点的边是否
+	// 打开、是否已封存（见 edgeOpenBit/sealedBit）。上下文创建即打开（父节点派发
+	// 时已计入未完成）。必须在同一个原子字里变更：排空关边与重新进入在途开边
+	// 并发时，只看计数或只看边位都会判错
+	subtreeState int32
 	// joinContinuation 本上下文是否发出了 join 的续流（只有首条到达的上下文会发出）：
 	// 0 否，1 在飞，2 已结清（子计数归零）
 	joinContinuation int32
@@ -399,8 +457,8 @@ type DefaultRuleContext struct {
 	parentRuleCtx *DefaultRuleContext
 	// Event that triggers once when all child nodes have completed, executed only once.
 	onAllNodeCompleted func()
-	// Indicates if the onAllNodeCompleted function has been executed.
-	onAllNodeCompletedDone int32
+	// completionDone onAllNodeCompleted 是否已触发
+	completionDone int32
 	// Pool for sub-rule chains.
 	ruleChainPool types.RuleEnginePool
 	// Indicates whether to skip executing child nodes, default is false.
@@ -511,6 +569,7 @@ func NewRuleContext(context context.Context, config types.Config, ruleChainCtx *
 		chainCache:      chainCache,
 		nodeOutputCache: &NodeOutputCache{},
 		hasEndNode:      hasEndNode,
+		subtreeState:    edgeOpenBit,
 	}
 }
 
@@ -692,7 +751,8 @@ func (ctx *DefaultRuleContext) NewNextNodeRuleContext(nextNode types.NodeCtx) *D
 		chainCache:      ctx.chainCache,      // 共享缓存
 		nodeOutputCache: ctx.nodeOutputCache, // 共享节点输出缓存
 
-		hasEndNode: ctx.hasEndNode,
+		hasEndNode:   ctx.hasEndNode,
+		subtreeState: edgeOpenBit,
 	}
 	// 继承 debugModeOverride（1=强制开启, -1=强制关闭, 0=使用节点默认值）
 	if v := atomic.LoadInt32(&ctx.debugModeOverride); v != 0 {
@@ -736,7 +796,7 @@ func (ctx *DefaultRuleContext) TellCollect(msg types.RuleMsg, callback func(msgL
 	}
 	var lcaNodeId string
 	var expectedFromIds map[string]struct{}
-	var joinAncestors map[string][]string
+	var ancestorChains map[string][]string
 	if ctx.ruleChainCtx != nil && ctx.self != nil {
 		// 获取LCA节点
 		if lcaNode, ok := ctx.ruleChainCtx.GetLCA(ctx.self.GetNodeId()); ok {
@@ -747,28 +807,19 @@ func (ctx *DefaultRuleContext) TellCollect(msg types.RuleMsg, callback func(msgL
 			for _, p := range parentIds {
 				expectedFromIds[p.Id] = struct{}{}
 			}
-			joinAncestors = ctx.ruleChainCtx.JoinAncestors(selfNodeId, expectedFromIds)
+			ancestorChains = ctx.ruleChainCtx.ancestorChains(selfNodeId, expectedFromIds)
 		}
 	}
-	state := ctx.observer.addInMsg(selfNodeId, fromId, lcaNodeId, expectedFromIds, joinAncestors, msg, errStr, callback)
-	if state == joinArrivalFirst {
-		// 续流只由首条到达的上下文发出。须先于下面的到达结清：那是上游 join 续流的
-		// 结清，后登记会让计数先减后加而瞬时归零
-		ctx.beginJoinContinuation()
-	}
+	state := ctx.observer.addInMsg(ctx, selfNodeId, fromId, lcaNodeId, expectedFromIds, ancestorChains, msg, errStr, callback)
 	if state == joinArrivalDropped && ctx.config.Logger != nil {
 		ctx.config.Logger.Warnf("join node %s already completed, message from %s dropped", selfNodeId, fromId)
 	}
 	//通知当前节点至共同祖先这分支链已经执行完。
-	if ctx.parentRuleCtx != nil {
-		ctx.parentRuleCtx.childDoneWithoutCallback()
-		// 父边已结清，本子树（join 续流）完成后的向上传递改为通知，不再扣减
-		atomic.StoreInt32(&ctx.joinArrivalSettled, 1)
-	}
-	// 注意：不调用 executedNode(fromId)
-	// LCA节点应该通过 childDoneWithoutCallback 流程在 waitingCount 归零时被标记为完成
-	// 而不是在这里立即标记。否则当 fork 节点直接连接到 join 节点时，
-	// fork 会在所有子节点完成前就被标记为完成，导致 join 过早触发回调。
+	ctx.observer.settleArrival(ctx, selfNodeId)
+	// 注意：不在这里标记 join 节点完成
+	// 汇合节点是否完成取决于它的续流，由续流排空时记录；LCA 节点则随父边结清、
+	// 计数归零被标记为完成。立即标记的话，fork 节点直连 join 时会在其他子节点
+	// 完成前就被标记为完成，导致 join 过早触发回调。
 	return state == joinArrivalFirst
 }
 
@@ -1192,31 +1243,126 @@ func (ctx *DefaultRuleContext) SetSkipTellNext(skip bool) {
 	}
 }
 
+// 子树在途计数：每个上下文到父节点有一条"边"，打开表示本子树在途、已计入父节点的
+// 未完成数。子节点进入在途时开边，排空时关边，开与关各自恰好向上传递一次。
+// 普通节点创建即开边、跑完关边。汇合节点多两段：等到前驱消息时先关边（所在分支
+// 就此结束，被条件跳过的兄弟分支不影响它靠祖先排空放行），触发续流时重新开边
+// （续流在途，祖先不会提前排空），续流跑完封存（迟到的前驱不能再把它拉回在途）。
+const (
+	// edgeOpenBit subtreeState 的 bit0：到父节点的边是否打开
+	edgeOpenBit int32 = 1
+	// sealedBit subtreeState 的 bit1：汇合续流已结束（跑完，或节点异常退出），
+	// 本上下文不会再续流。封存后边不再打开：迟到的前驱若让汇合"触发"，
+	// 已没有等待方去续流，打开的边将无人关闭
+	sealedBit int32 = 2
+)
+
+// subtreeCount 未完成子节点数。不 Tell 而直接结束的叶子会减到负数，<=0 即视为排空
+func subtreeCount(state int32) int32 {
+	return state >> 2
+}
+
+// subtreePending 是否还有在途子节点
+func (ctx *DefaultRuleContext) subtreePending() bool {
+	return subtreeCount(atomic.LoadInt32(&ctx.subtreeState)) > 0
+}
+
+// subtreeOpen 到父节点的边是否打开
+func subtreeOpen(state int32) bool {
+	return state&edgeOpenBit == edgeOpenBit
+}
+
 // 增加一个待执行子节点
 func (ctx *DefaultRuleContext) childReady(msg types.RuleMsg, relationType string) {
 	if relationType != types.Stream || (relationType == types.Stream && msg.GetMetadata().Has(types.KeyStreamStart)) {
-		atomic.AddInt32(&ctx.waitingCount, 1)
+		ctx.childInFlight()
 	}
+}
+
+// childInFlight 一个子节点进入在途。本子树此前已排空的话父边已关闭，须重新打开：
+// 这次在途才对祖先可见，完成时也才有边可结清
+func (ctx *DefaultRuleContext) childInFlight() {
+	atomic.AddInt32(&ctx.subtreeState, 4)
+	ctx.openEdge()
+}
+
+// openEdge 打开到父节点的边并通知父节点。已打开或已封存则什么都不做
+func (ctx *DefaultRuleContext) openEdge() bool {
+	for {
+		state := atomic.LoadInt32(&ctx.subtreeState)
+		if state&(edgeOpenBit|sealedBit) != 0 {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&ctx.subtreeState, state, state|edgeOpenBit) {
+			if ctx.parentRuleCtx != nil {
+				ctx.parentRuleCtx.childInFlight()
+			}
+			return true
+		}
+	}
+}
+
+// setPendingChildren 直接设置未完成子节点数。恢复执行时子上下文不经 childReady 创建
+func (ctx *DefaultRuleContext) setPendingChildren(n int32) {
+	atomic.StoreInt32(&ctx.subtreeState, n<<2|edgeOpenBit)
 }
 
 // 减少一个待执行子节点
 // 如果返回数量0，表示该分支链条已经都执行完成，递归父节点，直到所有节点都处理完，则触发onAllNodeCompleted事件。
 func (ctx *DefaultRuleContext) childDone() {
-	if atomic.AddInt32(&ctx.waitingCount, -1) <= 0 {
-		if atomic.CompareAndSwapInt32(&ctx.onAllNodeCompletedDone, 0, 1) {
-			ctx.onSubtreeCompleted(true)
+	if subtreeCount(atomic.AddInt32(&ctx.subtreeState, -4)) > 0 {
+		return
+	}
+	if atomic.LoadInt32(&ctx.joinContinuation) == 1 {
+		// 本上下文发出的汇合续流跑完：排空并封存
+		if ctx.seal() {
+			ctx.onSubtreeDrained()
+			ctx.settleJoinContinuation()
 		}
-		ctx.settleJoinContinuation()
+		return
+	}
+	if ctx.closeEdge() {
+		ctx.onSubtreeDrained()
 	}
 }
 
-// beginJoinContinuation 登记本上下文发出的 join 续流，子计数归零时结清
-func (ctx *DefaultRuleContext) beginJoinContinuation() {
-	atomic.StoreInt32(&ctx.joinContinuation, 1)
-	ctx.observer.continuationStarted()
+// closeEdge 子树排空：关闭到父节点的边。计数归零后又进入在途的不关
+func (ctx *DefaultRuleContext) closeEdge() bool {
+	for {
+		state := atomic.LoadInt32(&ctx.subtreeState)
+		if subtreeCount(state) > 0 || !subtreeOpen(state) {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&ctx.subtreeState, state, state&^edgeOpenBit) {
+			return true
+		}
+	}
 }
 
-// settleJoinContinuation join 续流结清。排在完成块之后：续流沿途的完成标记先落定，
+// seal 汇合续流跑完：关闭到父节点的边并封存。计数归零后又进入在途的不封
+func (ctx *DefaultRuleContext) seal() bool {
+	for {
+		state := atomic.LoadInt32(&ctx.subtreeState)
+		if subtreeCount(state) > 0 || !subtreeOpen(state) {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&ctx.subtreeState, state, state&^edgeOpenBit|sealedBit) {
+			return true
+		}
+	}
+}
+
+// sealed 汇合续流是否已结束
+func (ctx *DefaultRuleContext) sealed() bool {
+	return atomic.LoadInt32(&ctx.subtreeState)&sealedBit != 0
+}
+
+// drained 到父节点的边是否已关闭（子树排空，或汇合到达时已结清）
+func (ctx *DefaultRuleContext) drained() bool {
+	return !subtreeOpen(atomic.LoadInt32(&ctx.subtreeState))
+}
+
+// settleJoinContinuation 汇合续流结清。排在排空处理之后：续流沿途的完成标记先落定，
 // 暂扣的完成回调再触发
 func (ctx *DefaultRuleContext) settleJoinContinuation() {
 	if atomic.CompareAndSwapInt32(&ctx.joinContinuation, 1, 2) {
@@ -1224,9 +1370,46 @@ func (ctx *DefaultRuleContext) settleJoinContinuation() {
 	}
 }
 
-// onSubtreeCompleted 子树完成块：记录节点完成、向上传递并触发完成回调。
-// propagate=false 时由已结清祖先通知链调用，向上传递由调用链自行推进。
-func (ctx *DefaultRuleContext) onSubtreeCompleted(propagate bool) {
+// fireCompletion 触发完成回调，只触发一次
+func (ctx *DefaultRuleContext) fireCompletion() {
+	if atomic.CompareAndSwapInt32(&ctx.completionDone, 0, 1) {
+		ctx.onAllNodeCompleted()
+	}
+}
+
+// abandon 本上下文不会再续流（节点 panic，或上下文取消后组件直接返回）：
+// 封存并结清它登记的汇合，否则完成回调被一直扣住、下游 join 的排空兜底一直被堵。
+// 有在途的后续消息时留给它们完成时结清
+func (ctx *DefaultRuleContext) abandon() {
+	if atomic.LoadInt32(&ctx.joinContinuation) != 1 || ctx.subtreePending() {
+		return
+	}
+	ctx.markSealed()
+	if ctx.closeEdge() {
+		ctx.onSubtreeDrained()
+	} else if ctx.observer != nil {
+		// 等待前驱期间尚未排空过：补记节点完成，下游 join 的排空兜底据此放行
+		ctx.observer.executedNode(ctx.GetSelfId())
+	}
+	ctx.settleJoinContinuation()
+}
+
+// markSealed 封存，不论边当前是否打开
+func (ctx *DefaultRuleContext) markSealed() {
+	for {
+		state := atomic.LoadInt32(&ctx.subtreeState)
+		if state&sealedBit != 0 {
+			return
+		}
+		if atomic.CompareAndSwapInt32(&ctx.subtreeState, state, state|sealedBit) {
+			return
+		}
+	}
+}
+
+// onSubtreeDrained 子树排空：向上结清父边、记录节点完成、触发完成回调。
+// 上下文被重新打开（join 续流、TellSelf）后再次排空会再次进入，向上结清与开边一一对应
+func (ctx *DefaultRuleContext) onSubtreeDrained() {
 	// 在进行任何异步操作前捕获需要的值，避免并发问题
 	parentRuleCtx := ctx.parentRuleCtx
 	selfId := ctx.GetSelfId()
@@ -1235,15 +1418,10 @@ func (ctx *DefaultRuleContext) onSubtreeCompleted(propagate bool) {
 		parentSelfId = parentRuleCtx.GetSelfId()
 	}
 	observer := ctx.observer
-	onAllNodeCompleted := ctx.onAllNodeCompleted
 
 	//该节点已经执行完成，通知父节点
-	if propagate && parentRuleCtx != nil {
-		if atomic.LoadInt32(&ctx.joinArrivalSettled) == 1 {
-			parentRuleCtx.notifySettledAncestors()
-		} else {
-			parentRuleCtx.childDone()
-		}
+	if parentRuleCtx != nil {
+		parentRuleCtx.childDone()
 	}
 
 	// 只有在observer存在时才记录节点执行完成（通常是join节点场景）
@@ -1251,101 +1429,11 @@ func (ctx *DefaultRuleContext) onSubtreeCompleted(propagate bool) {
 		//记录当前节点执行完成
 		observer.executedNode(selfId)
 	}
-	//完成回调：join 续流未结清时暂扣，见 holdCompletion
-	if onAllNodeCompleted != nil {
-		if observer == nil || !observer.holdCompletion(ctx) {
-			onAllNodeCompleted()
-		}
-	}
-}
-
-// notifySettledAncestors 本子树的完成来自 join 续流排空：其到父节点的边在消息
-// 到达 join 时已提前结清，向上不得再扣减计数。同一条边被结清两次会让祖先计数
-// 提前归零，LCA 节点被过早标记完成，下游 join 的排空兜底将带不完整集合提前放行。
-// 沿途只对计数已归零（全部边已结清）的祖先补触发完成块，遇到计数>0 的祖先即止。
-// 停下时置位该祖先的 settlePending 并复查计数：若随后到达分支的结清恰好归零，
-// 由结清路径补触发（见 childDoneWithoutCallback），否则完成回调不会被任何路径触发
-func (ctx *DefaultRuleContext) notifySettledAncestors() {
-	for p := ctx; p != nil; p = p.parentRuleCtx {
-		if atomic.LoadInt32(&p.waitingCount) > 0 {
-			atomic.StoreInt32(&p.settlePending, 1)
-			if atomic.LoadInt32(&p.waitingCount) > 0 {
-				return
-			}
-		}
-		if atomic.CompareAndSwapInt32(&p.onAllNodeCompletedDone, 0, 1) {
-			p.onSubtreeCompleted(false)
-		}
-	}
-}
-
-// childDoneWithoutCallback 通知父节点有一个子节点执行完成，但不触发 onAllNodeCompleted 回调事件
-//
-// 与 childDone() 方法的区别：
-// 1. childDone(): 子节点执行完成时会触发 onAllNodeCompleted 回调，适用于正常节点执行完成场景
-// 2. childDoneWithoutCallback(): 子节点执行完成时不触发回调，专用于聚合多条分支链数据场景
-//
-// 使用场景：
-// - 配合 TellCollect 方法使用，查询该节点的父节点共同祖先是否所有分支到当前聚合节点都已经执行完成
-// - 用于多分支汇聚场景的状态跟踪，避免过早触发完成事件
-func (ctx *DefaultRuleContext) childDoneWithoutCallback() {
-	if atomic.AddInt32(&ctx.waitingCount, -1) <= 0 {
-		//if atomic.CompareAndSwapInt32(&ctx.onAllNodeCompletedDone, 0, 1) {
-
-		// 在进行任何异步操作前捕获需要的值，避免并发问题
-		parentRuleCtx := ctx.parentRuleCtx
-		selfId := ctx.GetSelfId()
-		var parentSelfId string
-		if parentRuleCtx != nil {
-			parentSelfId = parentRuleCtx.GetSelfId()
-		}
-		observer := ctx.observer
-
-		//有子节点执行完成，通知父节点
-		if parentRuleCtx != nil {
-			if atomic.LoadInt32(&ctx.joinArrivalSettled) == 1 {
-				// 父边已在到达时结清：只补 executedNode（LCA 排空信号），不扣减
-				parentRuleCtx.replaySettledAncestors()
-			} else {
-				parentRuleCtx.childDoneWithoutCallback()
-			}
-		}
-
-		// 只有在observer存在时才记录节点执行完成（通常是join节点场景）
-		if observer != nil && (parentRuleCtx == nil || selfId != parentSelfId) {
-			//记录当前节点执行完成
-			observer.executedNode(selfId)
-		}
-
-		// join 续流的传播曾在本节点因计数>0 停下并置位 settlePending：此刻
-		// 本分支边结清归零，补触发完成块并继续向上。续流此时未必跑完，
-		// 完成回调由 activeJoins 把关
-		if atomic.LoadInt32(&ctx.settlePending) == 1 {
-			ctx.notifySettledAncestors()
-		}
-		ctx.settleJoinContinuation()
-	}
-}
-
-// replaySettledAncestors join 续流的到达结清重放：只对计数已归零的祖先补
-// executedNode，不扣减计数、不触发 onAllNodeCompleted，遇到计数>0 的祖先即止。
-// 停下时的置位与复查同 notifySettledAncestors
-func (ctx *DefaultRuleContext) replaySettledAncestors() {
-	for p := ctx; p != nil; p = p.parentRuleCtx {
-		if atomic.LoadInt32(&p.waitingCount) > 0 {
-			atomic.StoreInt32(&p.settlePending, 1)
-			if atomic.LoadInt32(&p.waitingCount) > 0 {
-				return
-			}
-		}
-		parentRuleCtx := p.parentRuleCtx
-		selfId := p.GetSelfId()
-		var parentSelfId string
-		if parentRuleCtx != nil {
-			parentSelfId = parentRuleCtx.GetSelfId()
-		}
-		if p.observer != nil && (parentRuleCtx == nil || selfId != parentSelfId) {
-			p.observer.executedNode(selfId)
+	if ctx.onAllNodeCompleted != nil {
+		if observer == nil {
+			ctx.onAllNodeCompleted()
+		} else {
+			observer.completeSubtree(ctx)
 		}
 	}
 }
@@ -1445,7 +1533,7 @@ func (ctx *DefaultRuleContext) tellOrElse(msg types.RuleMsg, err error, defaultR
 						ctx.childReady(it.msg, it.rt)
 					}
 				} else {
-					//调用DoOnEnd 会调用 childDone()对waitingCount会减1，所以childReady和childDone成对出现
+					//调用DoOnEnd 会调用 childDone() 结清在途计数，所以childReady和childDone成对出现
 					ctx.childReady(it.msg, it.rt)
 				}
 			}
@@ -1519,7 +1607,8 @@ func (ctx *DefaultRuleContext) executeAfterAop(msg types.RuleMsg, err error, rel
 
 // 执行下一个节点
 func (ctx *DefaultRuleContext) tellNext(msg types.RuleMsg, nextNode types.NodeCtx, relationType string) {
-
+	// 声明在 defer 之前：recover 时要按它的状态收尾
+	nextCtx := (*DefaultRuleContext)(nil)
 	defer func() {
 		//捕捉异常
 		if e := recover(); e != nil {
@@ -1529,6 +1618,16 @@ func (ctx *DefaultRuleContext) tellNext(msg types.RuleMsg, nextNode types.NodeCt
 			}
 			//执行After aop
 			msg = ctx.executeAfterAop(msg, err, relationType)
+			if nextCtx != nil {
+				// 节点异常退出后不再续流，它登记的汇合就此结清
+				nextCtx.abandon()
+				// 边已关（到达或排空时结清过）或还有在途子节点（排空时会结清），
+				// 这条边不缺结清，补一条对冲 DoOnEnd 的结清；只有边开着且无在途
+				// 子节点才由 DoOnEnd 补上唯一一次
+				if nextCtx.drained() || nextCtx.subtreePending() {
+					ctx.childReady(msg, relationType)
+				}
+			}
 			// 以 Failure 结束分支并触发结束回调；DoOnEnd 内部会 childDone 结清计数
 			ctx.DoOnEnd(msg, err, types.Failure)
 		}
@@ -1573,7 +1672,7 @@ func (ctx *DefaultRuleContext) tellNext(msg types.RuleMsg, nextNode types.NodeCt
 	// Store current node output to cache before executing next node
 	ctx.StoreNodeOutput(ctx.GetSelfId(), msg)
 
-	nextCtx := ctx.NewNextNodeRuleContext(nextNode)
+	nextCtx = ctx.NewNextNodeRuleContext(nextNode)
 
 	//环绕aop
 	if !nextCtx.executeAroundAop(msg, relationType) {
@@ -1584,6 +1683,10 @@ func (ctx *DefaultRuleContext) tellNext(msg types.RuleMsg, nextNode types.NodeCt
 	// AroundAop 已经执行节点OnMsg逻辑，不在执行下面的逻辑
 	ctx.setRelationType(nextCtx, relationType)
 	nextNode.OnMsg(nextCtx, msg)
+	// 上下文取消后组件可能直接返回、不再续流：它登记的汇合不会再触发，就此结清
+	if atomic.LoadInt32(&nextCtx.joinContinuation) == 1 && ctx.GetContext() != nil && ctx.GetContext().Err() != nil {
+		nextCtx.abandon()
+	}
 }
 
 // setRelationType 优化关系类型的赋值，使用预定义的单例或复用已分配的 slice
