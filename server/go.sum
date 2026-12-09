@@ -686,6 +686,8 @@ github.com/rulego/rulego v1.0.1-0.20261113161704-c87c470d83d0 h1:SIf4kN0F4bGkpN7
 github.com/rulego/rulego v1.0.1-0.20261113161704-c87c470d83d0/go.mod h1:C+5ohZtTIBNB4l1UY3aVLX+OKAXOHbryRn0I3+no8cs=
 github.com/rulego/rulego v1.0.1-0.20261208131518-61b10340f667 h1:HiMD86gR5jk/HwMIrlSEb+UcHhai15PHMb79FB1oAUc=
 github.com/rulego/rulego v1.0.1-0.20261208131518-61b10340f667/go.mod h1:C+5ohZtTIBNB4l1UY3aVLX+OKAXOHbryRn0I3+no8cs=
+github.com/rulego/rulego v1.0.1-0.20261209082126-c8d414bcf44f h1:WvB3i0e/Fy5sUy/gj8MG99ZR7IfZoNYfQOvpLWhb7ks=
+github.com/rulego/rulego v1.0.1-0.20261209082126-c8d414bcf44f/go.mod h1:C+5ohZtTIBNB4l1UY3aVLX+OKAXOHbryRn0I3+no8cs=
 github.com/rulego/rulego-components v1.0.0 h1:NGZv3McwZoVm8qcEk4h8qdQtOda6yg5824pqvCoeG9k=
 github.com/rulego/rulego-components v1.0.0/go.mod h1:Tm4BX+lZWD7eHeFE+Rwbmz4iQXw+2zEVyBC1iPUFfRs=
 github.com/rulego/rulego-components v1.0.1-0.20261029032838-add944b0253e h1:7A1FJ+i/CKDTaWZMwfsaVTccumMm0cD7ntr/dxfgBWg=
