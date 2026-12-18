@@ -145,9 +145,18 @@ func (s *runLogServiceImpl) SaveRunLog(username string, ctx types.RuleContext, s
 		}
 	}
 
+	// 实例运行的引擎 id 是 链id@键：按引擎 id 落库，实例执行就进不了链的运行记录列表
+	//（按链 id 查询）。拆回链 id 归档，键记入 InstanceKey。链 id 本身含 @ 时会被当成
+	// 实例拆开，与调试日志 DebugSourceOf 同口径
+	chainId := snapshot.RuleChain.RuleChain.ID
+	instanceKey := ""
+	if owner, key, ok := model.SplitInstanceId(chainId); ok {
+		chainId = owner
+		instanceKey = key
+	}
 	event := model.Event{
 		Id:            snapshot.Id,
-		ChainId:       snapshot.RuleChain.RuleChain.ID,
+		ChainId:       chainId,
 		ChainName:     snapshot.RuleChain.RuleChain.Name,
 		StartTs:       snapshot.StartTs,
 		EndTs:         snapshot.EndTs,
@@ -156,6 +165,7 @@ func (s *runLogServiceImpl) SaveRunLog(username string, ctx types.RuleContext, s
 		ErrorMsg:      errorMsg,
 		ErrorNode:     errorNode,
 		TriggerSource: triggerSource,
+		InstanceKey:   instanceKey,
 		Level:         level.String(),
 	}
 	// EndTs 未赋值等异常下差值为负，钳为 0 保证非负

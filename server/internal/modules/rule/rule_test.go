@@ -28,6 +28,12 @@ import (
 
 func setupRuleModule(t *testing.T) (*Module, *app.Container) {
 	t.Helper()
+	return setupRuleModuleWith(t, nil)
+}
+
+// setupRuleModuleWith 建模块实例；configure 在模块 Init 前改配置、往容器注册服务
+func setupRuleModuleWith(t *testing.T, configure func(cfg *config.Config, container *app.Container)) (*Module, *app.Container) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	cfg := config.Config{DataDir: tmpDir, DefaultUsername: "admin"}
 	cfg.InitUserMap()
@@ -36,6 +42,9 @@ func setupRuleModule(t *testing.T) (*Module, *app.Container) {
 	logger := types.DefaultLogger()
 	provider := filestore.NewFileStoreProvider(cfg, logger)
 	container.Register("store.provider", store.StoreProvider(provider))
+	if configure != nil {
+		configure(&cfg, container)
+	}
 
 	ctx := &app.ModuleContext{Container: container, Config: &cfg, Logger: logger}
 

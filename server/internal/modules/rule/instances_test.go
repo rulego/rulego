@@ -6,10 +6,16 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/rulego/rulego/api/types"
+	"github.com/rulego/rulego/server/app"
+	"github.com/rulego/rulego/server/config"
+	"github.com/rulego/rulego/server/internal/runlogutil"
 	"github.com/rulego/rulego/server/model"
+	"github.com/rulego/rulego/server/services"
 	"github.com/rulego/rulego/utils/str"
 )
 
@@ -629,6 +635,74 @@ func TestInstanceEditKeepsChainOffline(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	assertInPool(t, m, "tpl@41-50", true)
+}
+
+// capturingRunLog 截获运行记录回调里的链 id
+type capturingRunLog struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (c *capturingRunLog) SaveRunLog(_ string, _ types.RuleContext, snapshot types.RuleChainRunSnapshot, _ runlogutil.Level, _ string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ids = append(c.ids, snapshot.RuleChain.RuleChain.ID)
+	return nil
+}
+
+func (c *capturingRunLog) List(string, string, time.Time, time.Time, int, int) ([]model.Event, int, error) {
+	return nil, 0, nil
+}
+func (c *capturingRunLog) Get(string, string) (model.Event, error) { return model.Event{}, nil }
+func (c *capturingRunLog) Delete(string, string) error             { return nil }
+func (c *capturingRunLog) DeleteByChainId(string, string) error    { return nil }
+
+func (c *capturingRunLog) recorded() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.ids...)
+}
+
+// startModuleWithRunLog 开启运行记录并截获回调的模块实例
+func startModuleWithRunLog(t *testing.T) (*Module, *capturingRunLog) {
+	t.Helper()
+	capture := &capturingRunLog{}
+	m, _ := setupRuleModuleWith(t, func(cfg *config.Config, container *app.Container) {
+		cfg.RunLogMode = "summary"
+		if err := container.Register(services.KeyRunLogService, services.RunLogService(capture)); err != nil {
+			t.Fatalf("register run log service: %v", err)
+		}
+	})
+	t.Cleanup(func() { m.Stop(context.Background()) })
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return m, capture
+}
+
+// TestTryRunArchivesRunLogUnderChain 试跑引擎的 id 每次都是新的，运行记录要归档回
+// 链 id：按引擎 id 落库就成了链的运行记录列表永远查不到的记录
+func TestTryRunArchivesRunLogUnderChain(t *testing.T) {
+	m, capture := startModuleWithRunLog(t)
+	const chainId = "tpl"
+	saveChain(t, m, chainId, varsTestChainDsl)
+	msg := types.NewMsg(0, "TEST", types.JSON, types.NewMetadata(), `{"value":1}`)
+
+	if _, err := m.TryRun("admin", chainId, nil, msg); err != nil {
+		t.Fatalf("TryRun: %v", err)
+	}
+	// 对照：池内引擎（链在线且无实例）的记录本来就是链 id
+	if err := m.ExecuteAndWait("admin", chainId, msg); err != nil {
+		t.Fatalf("ExecuteAndWait: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for len(capture.recorded()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ids := capture.recorded(); len(ids) != 2 || ids[0] != chainId || ids[1] != chainId {
+		t.Errorf("run log chain ids = %v, want [%s %s] (try run archived under the chain)", ids, chainId, chainId)
+	}
 }
 
 // TestListInstancesPaged 分页、keywords 过滤、全量口径统计与 size 上限；

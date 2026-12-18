@@ -432,9 +432,7 @@ func indexOfInstance(instances []model.ChainInstance, key string) int {
 }
 
 // TryRun 用一组临时变量试跑一次：编译一次性引擎、跑完即弃，不进引擎池、不落库、不影响任何实例。
-// vars 同名键覆盖链默认值（引擎 WithVars 的合并语义）；msg 的 _targetNodePath/_skipTellNext
-// 与 execute 同义（_onlyNodeId 仅执行此节点）。返回链路末端的消息。
-// 试跑只验证链执行，构建时关闭端点，不启动端口/订阅/定时器
+// vars 同名键覆盖链默认值（引擎 WithVars 的合并语义）。返回链路末端的消息
 func (m *Module) TryRun(username, chainId string, vars map[string]string, msg types.RuleMsg) (types.RuleMsg, error) {
 	// 实例运行 id 不给试跑：它的取值就是实例参数，直接对 链id@键 execute 即可
 	if _, _, ok := m.resolveInstance(username, chainId); ok {
@@ -452,8 +450,10 @@ func (m *Module) TryRun(username, chainId string, vars map[string]string, msg ty
 	if err != nil {
 		return msg, err
 	}
+	// 只验证链执行：构建时关闭端点，不启动端口/订阅/定时器
 	cfg := ue.RuleConfig()
 	cfg.EndpointEnabled = false
+	archiveRunLogTo(chainId, &cfg)
 	eng, err := rulegoengine.NewRuleEngine("try-"+strconv.FormatInt(time.Now().UnixNano(), 10), instanceDef,
 		rulego.WithConfig(cfg), rulego.WithVars(vars))
 	if err != nil {
@@ -463,15 +463,40 @@ func (m *Module) TryRun(username, chainId string, vars map[string]string, msg ty
 
 	var out types.RuleMsg
 	var outErr error
-	opts := []types.RuleContextOption{types.WithOnEnd(func(_ types.RuleContext, endMsg types.RuleMsg, endErr error, _ string) {
+	opts := append(tryRunOpts(msg), types.WithOnEnd(func(_ types.RuleContext, endMsg types.RuleMsg, endErr error, _ string) {
 		out, outErr = endMsg, endErr
-	})}
+	}))
+	eng.OnMsgAndWait(msg, opts...)
+	return out, outErr
+}
+
+// archiveRunLogTo 把一次性引擎的运行记录归档到链 id。试跑引擎的 id 每次都是新的，
+// 按引擎 id 落库就成了链的运行记录列表永远查不到的记录
+func archiveRunLogTo(chainId string, cfg *types.Config) {
+	onCompleted := cfg.OnRuleChainCompleted
+	if onCompleted == nil {
+		return
+	}
+	cfg.OnRuleChainCompleted = func(ctx types.RuleContext, snapshot types.RuleChainRunSnapshot) {
+		snapshot.RuleChain.RuleChain.ID = chainId
+		onCompleted(ctx, snapshot)
+	}
+}
+
+// tryRunOpts 把消息元数据里的逐消息选项翻译成引擎选项，与 execute 路由同义
+func tryRunOpts(msg types.RuleMsg) []types.RuleContextOption {
+	if msg.Metadata == nil {
+		return nil
+	}
+	var opts []types.RuleContextOption
+	if msg.Metadata.GetValue(types.KeyDebugMode) == types.ValueTrue {
+		opts = append(opts, types.WithDebugMode(true))
+	}
 	if startNode := strings.TrimPrefix(msg.Metadata.GetValue(constants.ParamTargetNodePath), ":"); startNode != "" {
 		opts = append(opts, types.WithStartNode(startNode))
 	}
 	if msg.Metadata.GetValue(types.KeySkipTellNext) == types.ValueTrue {
 		opts = append(opts, types.WithSkipTellNext())
 	}
-	eng.OnMsgAndWait(msg, opts...)
-	return out, outErr
+	return opts
 }

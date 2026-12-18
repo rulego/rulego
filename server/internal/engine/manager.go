@@ -734,6 +734,11 @@ func (ue *UserEngine) initRuleConfig() {
 				return
 			}
 			username := runlogutil.UsernameFromCtx(ctx)
+			if username == "" {
+				// 未经 SaveAndLoad 落库的链（文件播种）不带 KeyUsername 标记；运行记录按
+				// 用户分桶，空用户名会让记录离开该用户的列表，按引擎归属兜底
+				username = ue.username
+			}
 			source := ""
 			if out := ctx.GetOut(); out.Metadata != nil {
 				source = out.Metadata.GetValue(constants.ParamTriggerSource)

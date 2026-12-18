@@ -9,8 +9,10 @@ import (
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/server/app"
 	"github.com/rulego/rulego/server/config"
+	"github.com/rulego/rulego/server/internal/runlogutil"
 	"github.com/rulego/rulego/server/internal/store/filestore"
 	"github.com/rulego/rulego/server/internal/store/nopstore"
+	"github.com/rulego/rulego/server/model"
 	"github.com/rulego/rulego/server/services"
 	"github.com/rulego/rulego/server/store"
 )
@@ -169,5 +171,54 @@ func TestSendDebugDataToClients_UserFilter(t *testing.T) {
 	case <-bobCh:
 		t.Error("bob client should not receive alice data")
 	default:
+	}
+}
+
+// capturingRunLogStore 捕获 Save 的 Event 供断言
+type capturingRunLogStore struct {
+	events []model.Event
+}
+
+func (s *capturingRunLogStore) Save(username string, event model.Event) error {
+	s.events = append(s.events, event)
+	return nil
+}
+func (s *capturingRunLogStore) List(username, chainId string, startTime, endTime time.Time, size, page int) ([]model.Event, int, error) {
+	return nil, 0, nil
+}
+func (s *capturingRunLogStore) Get(username, logId string) (model.Event, error) {
+	return model.Event{}, nil
+}
+func (s *capturingRunLogStore) Delete(username, logId string) error            { return nil }
+func (s *capturingRunLogStore) DeleteByChainId(username, chainId string) error { return nil }
+
+// TestSaveRunLog_InstanceAttribution 实例运行（链id@键）落库归档到基础链 id 并带
+// InstanceKey，链自身运行不受影响——列表按 链id: 前缀查询，不拆键则实例执行
+// 对运行记录列表永远不可见
+func TestSaveRunLog_InstanceAttribution(t *testing.T) {
+	fake := &capturingRunLogStore{}
+	svc := &runLogServiceImpl{cfg: &config.Config{}, store: fake}
+
+	save := func(id string) {
+		snapshot := types.RuleChainRunSnapshot{}
+		snapshot.RuleChain.RuleChain.ID = id
+		snapshot.StartTs = time.Now().UnixMilli()
+		snapshot.EndTs = snapshot.StartTs + 10
+		if err := svc.SaveRunLog("admin", nil, snapshot, runlogutil.LevelSummary, "manual"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("thing_chain@night")
+	save("thing_chain")
+
+	if len(fake.events) != 2 {
+		t.Fatalf("saved %d events, want 2", len(fake.events))
+	}
+	inst, plain := fake.events[0], fake.events[1]
+	if inst.ChainId != "thing_chain" || inst.InstanceKey != "night" {
+		t.Errorf("instance event chainId=%q instanceKey=%q, want chainId=thing_chain instanceKey=night", inst.ChainId, inst.InstanceKey)
+	}
+	if plain.ChainId != "thing_chain" || plain.InstanceKey != "" {
+		t.Errorf("plain event chainId=%q instanceKey=%q, want chainId=thing_chain empty instanceKey", plain.ChainId, plain.InstanceKey)
 	}
 }
