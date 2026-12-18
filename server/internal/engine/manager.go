@@ -439,7 +439,12 @@ func (ue *UserEngine) ReloadChainsReferencingGlobal(keys []string) (reloaded []s
 		if !globalRefHit(dsl, keys) {
 			return true
 		}
-		if err := re.Reload(rulego.WithConfig(cfg)); err != nil {
+		// 端点关着的引擎重载后保持关闭：带实例链的默认执行器一旦被打开端点，会和实例重复触发
+		engineCfg := cfg
+		if eng, ok := v.(*rulegoEngine.RuleEngine); ok && !eng.Config.EndpointEnabled {
+			engineCfg.EndpointEnabled = false
+		}
+		if err := re.Reload(rulego.WithConfig(engineCfg)); err != nil {
 			failed[re.Id()] = err
 			return true
 		}
@@ -526,7 +531,7 @@ func (ue *UserEngine) GetEngine(chainId string) (types.RuleEngine, bool) {
 	return ue.pool.Get(chainId)
 }
 
-// LoadRule 从存储加载规则链到引擎池。带实例的链只部署实例，链本身不进池
+// LoadRule 从存储加载规则链到引擎池。带实例的链对齐为默认执行器 + 实例
 func (ue *UserEngine) LoadRule(chainId string) error {
 	def, err := ue.ruleStore.Get(ue.username, chainId)
 	if err != nil {
@@ -535,7 +540,7 @@ func (ue *UserEngine) LoadRule(chainId string) error {
 	return ue.loadDef(chainId, def)
 }
 
-// loadDef 把 DSL 编译进引擎池（已存在则 reload）；带实例的链改为对齐实例运行态。
+// loadDef 把 DSL 编译进引擎池（已存在则 reload）；带实例的链改为对齐运行态。
 // 先按字节流探测 instances 键再反序列化：绝大多数链没有实例，
 // 冷启动逐链全量解析只为探测会让启动解析成本翻倍
 func (ue *UserEngine) loadDef(chainId string, def []byte) error {
@@ -556,10 +561,12 @@ func (ue *UserEngine) loadDef(chainId string, def []byte) error {
 	return err
 }
 
-// ReconcileInstances 让链的实例运行态与定义对齐：链未下线且实例 enabled 的在池里运行，
-// 其余（停用、已从定义移除）移出池，链本身不进池。
-// reload 里的实例若在运行则重建（参数变了）。实例参数经 WithVars 交给引擎绑定，
-// 引用到的变量缺值时部署失败。单个实例失败只记日志并放进返回值，不影响其余实例。
+// ReconcileInstances 让链的运行态与定义对齐。链在线时链本身以「默认执行器」常驻引擎池：
+// 按链 id 的执行、子链调用、状态查询都落到它上面；它的端点是关闭的，不会和实例重复触发。
+// 实例里未下线且 enabled 的在池里运行，其余（停用、已从定义移除）移出池；链下线时
+// 默认执行器与实例一并移出。reload 里的实例若在运行则重建（参数变了）。实例参数经
+// WithVars 交给引擎绑定，引用到的变量缺值时部署失败。单个实例失败只记日志并放进
+// 返回值，不影响其余实例。
 func (ue *UserEngine) ReconcileInstances(chainId string, def []byte, reload map[string]bool) map[string]error {
 	var ruleChain types.RuleChain
 	if err := json.Unmarshal(def, &ruleChain); err != nil {
@@ -569,11 +576,20 @@ func (ue *UserEngine) ReconcileInstances(chainId string, def []byte, reload map[
 	if err != nil {
 		return map[string]error{chainId: err}
 	}
+	// 默认执行器每次都重建：池里按链 id 放着的可能是带实例之前按普通链运行的引擎（端点开着），
+	// 从外面分不出来
 	ue.pool.Del(chainId)
 
 	failed := make(map[string]error)
 	running := make(map[string]bool)
 	online := !ruleChain.RuleChain.Disabled
+	if online {
+		cfg := ue.ruleConfig
+		cfg.EndpointEnabled = false
+		if _, err := ue.pool.New(chainId, instanceDef, rulego.WithConfig(cfg)); err != nil {
+			ue.logger.Errorf("deploy default executor of %s error: %s", chainId, err.Error())
+		}
+	}
 	for _, inst := range model.ParseInstances(&ruleChain) {
 		instanceId := model.InstanceId(chainId, inst.Key)
 		if !online || !inst.Enabled {

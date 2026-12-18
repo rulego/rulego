@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rulego/rulego/api/types"
+	rulegoengine "github.com/rulego/rulego/engine"
 	"github.com/rulego/rulego/server/app"
 	"github.com/rulego/rulego/server/config"
 	"github.com/rulego/rulego/server/internal/runlogutil"
@@ -70,6 +71,18 @@ func assertInPool(t *testing.T, m *Module, engineId string, want bool) {
 	}
 }
 
+// assertDefaultExecutor 池里按链 id 常驻的是默认执行器：在线、端点关闭
+func assertDefaultExecutor(t *testing.T, m *Module, chainId string) {
+	t.Helper()
+	re, ok := m.GetEngine("admin", chainId)
+	if !ok {
+		t.Fatalf("default executor %s not in pool", chainId)
+	}
+	if eng, ok := re.(*rulegoengine.RuleEngine); !ok || eng.Config.EndpointEnabled {
+		t.Errorf("engine %s should be the default executor with endpoints disabled", chainId)
+	}
+}
+
 // runFilter 往 exprFilter 链发一条消息，返回分支名
 func runFilter(t *testing.T, m *Module, engineId string, value int) string {
 	t.Helper()
@@ -92,7 +105,7 @@ func storedInstances(t *testing.T, m *Module, chainId string) []model.ChainInsta
 	return model.ParseInstances(&def)
 }
 
-// TestInstanceLifecycle 普通链→首个实例替换链本身→参数生效→启停→更新→删光后保持下线
+// TestInstanceLifecycle 普通链→首个实例后链本身换成默认执行器→参数生效→启停→更新→删光后恢复普通链
 func TestInstanceLifecycle(t *testing.T) {
 	m := startModule(t)
 	const chainId = "tpl"
@@ -102,7 +115,7 @@ func TestInstanceLifecycle(t *testing.T) {
 	if err := m.CreateInstance("admin", chainId, model.ChainInstance{Key: "g1", Enabled: true, Vars: map[string]string{"limit": "10"}}); err != nil {
 		t.Fatalf("CreateInstance: %v", err)
 	}
-	assertInPool(t, m, chainId, false)
+	assertDefaultExecutor(t, m, chainId)
 	assertInPool(t, m, "tpl@g1", true)
 	if relation := runFilter(t, m, "tpl@g1", 15); relation != "True" {
 		t.Errorf("instance limit 10: value 15 -> %s, want True", relation)
@@ -305,7 +318,7 @@ func TestInstanceRestartRestoresRunningSet(t *testing.T) {
 	restart()
 	assertInPool(t, m, "tpl@a", true)
 	assertInPool(t, m, "tpl@b", true)
-	assertInPool(t, m, chainId, false)
+	assertDefaultExecutor(t, m, chainId)
 
 	// 单独停掉的实例重启后不恢复
 	if err := m.OperateInstance("admin", chainId, "b", "stop"); err != nil {
@@ -451,7 +464,7 @@ func TestCreateInstances(t *testing.T) {
 	}
 	assertInPool(t, m, "tpl@1-10", true)
 	assertInPool(t, m, "tpl@11-20", false)
-	assertInPool(t, m, chainId, false)
+	assertDefaultExecutor(t, m, chainId)
 	if instances := storedInstances(t, m, chainId); len(instances) != 2 || instances[1].Name != "11-20" {
 		t.Errorf("stored instances = %+v, want 2 with name defaulting to key", instances)
 	}
@@ -635,6 +648,119 @@ func TestInstanceEditKeepsChainOffline(t *testing.T) {
 		t.Fatalf("Deploy: %v", err)
 	}
 	assertInPool(t, m, "tpl@41-50", true)
+}
+
+// TestInstancedChainRunsByChainId 带实例的链按链 id 照常可执行：承接的是池里的默认
+// 执行器，用链默认值，与实例互不影响；链下线后默认执行器与实例一并出池
+func TestInstancedChainRunsByChainId(t *testing.T) {
+	m := startModule(t)
+	const chainId = "tpl"
+	saveChain(t, m, chainId, varsTestChainDsl)
+	if err := m.CreateInstance("admin", chainId, model.ChainInstance{Key: "g1", Enabled: true, Vars: map[string]string{"limit": "100"}}); err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
+	assertDefaultExecutor(t, m, chainId)
+
+	// 链默认值 limit=5：50 > 5；实例按自己的 limit=100 判定
+	if relation := runFilter(t, m, chainId, 50); relation != "True" {
+		t.Errorf("execute by chain id: value 50 -> %s, want True (chain default limit 5)", relation)
+	}
+	if relation := runFilter(t, m, "tpl@g1", 50); relation != "False" {
+		t.Errorf("instance limit 100: value 50 -> %s, want False", relation)
+	}
+	// REST、MCP 走的模块入口同样通
+	msg := types.NewMsg(0, "TEST", types.JSON, types.NewMetadata(), `{"value":50}`)
+	if err := m.ExecuteAndWait("admin", chainId, msg); err != nil {
+		t.Fatalf("ExecuteAndWait(%s): %v", chainId, err)
+	}
+	if err := m.Execute("admin", chainId, msg); err != nil {
+		t.Fatalf("Execute(%s): %v", chainId, err)
+	}
+
+	// 下线后 not found：未上线不能调试
+	if err := m.Undeploy("admin", chainId); err != nil {
+		t.Fatalf("Undeploy: %v", err)
+	}
+	assertInPool(t, m, chainId, false)
+	err := m.ExecuteAndWait("admin", chainId, msg)
+	if err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Errorf("offline instanced chain should be not found, got %v", err)
+	}
+}
+
+// TestInstancedChainSavesKeepInstances 带实例的链改基础信息、链配置都落在存储 DSL 上：
+// 池里的默认执行器拿的是剥掉实例的定义，改它会把实例洗掉；改完在跑的实例按新定义重建
+func TestInstancedChainSavesKeepInstances(t *testing.T) {
+	m := startModule(t)
+	const chainId = "tpl"
+	saveChain(t, m, chainId, varsTestChainDsl)
+	if err := m.CreateInstance("admin", chainId, model.ChainInstance{Key: "g1", Enabled: true, Vars: map[string]string{"limit": "100"}}); err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
+
+	if err := m.SaveBaseInfo("admin", chainId, types.RuleChainBaseInfo{
+		Name:          "renamed",
+		Root:          true,
+		Configuration: types.Configuration{types.Vars: map[string]interface{}{"limit": "5"}},
+	}); err != nil {
+		t.Fatalf("SaveBaseInfo: %v", err)
+	}
+	if instances := storedInstances(t, m, chainId); len(instances) != 1 || instances[0].Key != "g1" {
+		t.Fatalf("instances after SaveBaseInfo = %+v, want g1 kept", instances)
+	}
+	ue, _ := m.getUserEngine("admin")
+	re, ok := ue.GetEngine("tpl@g1")
+	if !ok {
+		t.Fatal("instance must keep running after SaveBaseInfo")
+	}
+	if def := re.Definition(); def.RuleChain.Name != "renamed" {
+		t.Errorf("running instance name = %q, want renamed (rebuilt with the new base info)", def.RuleChain.Name)
+	}
+
+	if err := m.SaveConfiguration("admin", chainId, types.Vars, map[string]interface{}{"limit": "200"}); err != nil {
+		t.Fatalf("SaveConfiguration: %v", err)
+	}
+	if instances := storedInstances(t, m, chainId); len(instances) != 1 || instances[0].Key != "g1" {
+		t.Fatalf("instances after SaveConfiguration = %+v, want g1 kept", instances)
+	}
+	// 默认执行器按新的链默认值（200）判定：150 不再大于阈值
+	assertDefaultExecutor(t, m, chainId)
+	if relation := runFilter(t, m, chainId, 150); relation != "False" {
+		t.Errorf("after SaveConfiguration: value 150 -> %s, want False (new default limit 200)", relation)
+	}
+	// 实例参数不被链默认值覆盖：实例仍是 limit=100，150 大于它
+	if relation := runFilter(t, m, "tpl@g1", 150); relation != "True" {
+		t.Errorf("instance limit 100: value 150 -> %s, want True", relation)
+	}
+}
+
+// globalTestChainDsl 引用 ${global.threshold} 的链
+const globalTestChainDsl = `{
+  "ruleChain": {"id": "tpl", "name": "tplChain"},
+  "metadata": {
+    "firstNodeIndex": 0,
+    "nodes": [
+      {"id": "n1", "type": "exprFilter", "name": "f", "configuration": {"expr": "msg.value > ${global.threshold}"}}
+    ]
+  }
+}`
+
+// TestInstancedChainGlobalReloadKeepsEndpointsOff 改 global 触发的重载带着用户的引擎配置
+// （端点开着），默认执行器重载后端点必须保持关闭，否则会和实例重复触发
+func TestInstancedChainGlobalReloadKeepsEndpointsOff(t *testing.T) {
+	m := startModule(t)
+	const chainId = "tpl"
+	m.engine.PropagateGlobal(map[string]string{"threshold": "5"}, []string{"threshold"})
+	saveChain(t, m, chainId, globalTestChainDsl)
+	if err := m.CreateInstance("admin", chainId, model.ChainInstance{Key: "g1", Enabled: true}); err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
+
+	m.engine.PropagateGlobal(map[string]string{"threshold": "9"}, []string{"threshold"})
+	assertDefaultExecutor(t, m, chainId)
+	if relation := runFilter(t, m, chainId, 7); relation != "False" {
+		t.Errorf("after global reload: value 7 -> %s, want False (threshold 9)", relation)
+	}
 }
 
 // capturingRunLog 截获运行记录回调里的链 id

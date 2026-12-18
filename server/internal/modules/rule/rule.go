@@ -414,7 +414,7 @@ func (m *Module) deployLocked(username, chainId string) error {
 		return err
 	}
 	if model.HasInstances(&ruleChain) {
-		// 带实例的链：对齐实例运行态，链本身不进池。保存/部署全量重建在跑的实例——
+		// 带实例的链：对齐运行态（默认执行器 + 实例）。保存/部署全量重建在跑的实例——
 		// 模板（链 DSL）变了要让新逻辑对每个实例生效，只动参数才走实例接口的精准重建
 		err = m.refreshInstances(ue, chainId, def)
 	} else if ruleEngine, ok := ue.GetEngine(chainId); ok {
@@ -576,8 +576,10 @@ func (m *Module) SaveBaseInfo(username, chainId string, baseInfo types.RuleChain
 		return err
 	}
 	_ = ue.SaveSetting(constants.SettingKeyLatestChainId, chainId)
+	// 带实例的链只能改存储 DSL：池里按链 id 常驻的默认执行器拿的是剥掉实例数组的定义，
+	// 在它的快照上改会把实例洗掉
 	ruleEngine, ok := ue.GetEngine(chainId)
-	if ok {
+	if ok && !storedChainInstanced(ue, username, chainId) {
 		// 在 DSL 快照的副本上修改：直接改运行中引擎的 Definition 会与消息执行路径
 		// 并发读写 AdditionalInfo map，触发进程级 fatal（不可 recover）
 		def, err := snapshotDefinition(ruleEngine)
@@ -599,7 +601,7 @@ func (m *Module) SaveBaseInfo(username, chainId string, baseInfo types.RuleChain
 		}
 		return ue.RuleStore().Save(username, chainId, formatted)
 	}
-	// 引擎未命中不等于链不存在：已下线的链和带实例的链本身都不在引擎池里。
+	// 引擎未命中不等于链不存在：已下线的链不在引擎池里。
 	// 存储已有该链时在存储 DSL 副本上合并基础信息，保持下线状态，不重新上线
 	if stored, err := ue.RuleStore().Get(username, chainId); err == nil {
 		var def types.RuleChain
@@ -619,7 +621,7 @@ func (m *Module) SaveBaseInfo(username, chainId string, baseInfo types.RuleChain
 		if err := ue.RuleStore().Save(username, chainId, formatted); err != nil {
 			return err
 		}
-		// 带实例的链：基础信息变更要重建运行中的实例才生效
+		// 带实例的链：变更要重建运行中的实例才生效
 		return m.refreshInstances(ue, chainId, formatted)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -674,12 +676,13 @@ func (m *Module) SaveConfiguration(username, chainId string, key string, configu
 		return err
 	}
 	_ = ue.SaveSetting(constants.SettingKeyLatestChainId, chainId)
+	// 带实例的链只能改存储 DSL，原因同 SaveBaseInfo
 	ruleEngine, ok := ue.GetEngine(chainId)
-	if !ok {
+	if !ok || storedChainInstanced(ue, username, chainId) {
 		if err := m.saveConfigurationToStore(ue, username, chainId, key, configuration); err != nil {
 			return err
 		}
-		// 带实例的链：配置变更要重建运行中的实例才生效
+		// 带实例的链：变更要重建运行中的实例才生效
 		stored, err := ue.RuleStore().Get(username, chainId)
 		if err != nil {
 			return err
@@ -709,8 +712,8 @@ func (m *Module) SaveConfiguration(username, chainId string, key string, configu
 	return ue.RuleStore().Save(username, chainId, formatted)
 }
 
-// saveConfigurationToStore 在存储 DSL 副本上落链配置。已下线的链不在引擎池，
-// 直接改存储并保持下线状态，避免「改个变量把链改没/悄悄上线」
+// saveConfigurationToStore 在存储 DSL 副本上落链配置，保持链的上线状态：已下线的链
+// 不在引擎池，直接改存储，避免「改个变量把链改没/悄悄上线」；带实例的链只能走这里
 func (m *Module) saveConfigurationToStore(ue services.UserEngine, username, chainId, key string, configuration interface{}) error {
 	stored, err := ue.RuleStore().Get(username, chainId)
 	if err != nil {

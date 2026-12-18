@@ -366,6 +366,12 @@ func (m *Module) refreshInstances(ue services.UserEngine, chainId string, def []
 	return instanceError(ue.ReconcileInstances(chainId, def, reload))
 }
 
+// storedChainInstanced 存储里的链是否带实例
+func storedChainInstanced(ue services.UserEngine, username, chainId string) bool {
+	def, err := ue.RuleStore().GetAsRuleChain(username, chainId)
+	return err == nil && model.HasInstances(&def)
+}
+
 // runningInstanceKeys 当前在引擎池里的实例键
 func (m *Module) runningInstanceKeys(ue services.UserEngine, chainId string, instances []model.ChainInstance) map[string]bool {
 	running := make(map[string]bool)

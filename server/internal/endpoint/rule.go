@@ -468,7 +468,8 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).Wait().End())
 
 	// 实例管理。实例运行 id 为 链id@键，参数内嵌链 DSL 的 additionalInfo.instances，
-	// 增删改启停都写回链文件；带实例的链本身不运行，只有实例运行。
+	// 增删改启停都写回链文件；带实例的链端点只在实例上运行，链本身以关闭端点的默认
+	// 执行器常驻引擎池，承接按链 id 的执行（execute/notify/子链调用）。
 	// GET /rules/:id/instances - 实例列表（含运行状态）。支持 page/size/keywords：
 	// page≥1；size>0 分页（上限 model.MaxInstancePageSize），缺省或非法不分页返回全部；
 	// keywords 对键/名不区分大小写包含匹配。响应附 total（过滤后）与全量口径的

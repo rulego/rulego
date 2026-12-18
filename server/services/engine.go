@@ -12,8 +12,9 @@ type UserEngine interface {
 	RuleConfig() types.Config
 	RuleStore() store.RuleStore
 	GetEngine(chainId string) (types.RuleEngine, bool)
-	// ReconcileInstances 让链的实例运行态与定义对齐：链未下线且 enabled 的实例运行，
-	// 其余移出池，链本身不进池；reload 里的实例若在运行则重建。返回部署失败的实例
+	// ReconcileInstances 让链的运行态与定义对齐：链在线时以关闭端点的默认执行器常驻池里，
+	// 未下线且 enabled 的实例运行，其余移出池；reload 里的实例若在运行则重建。
+	// 返回部署失败的实例
 	ReconcileInstances(chainId string, def []byte, reload map[string]bool) map[string]error
 	// StopChain 把链本身与它的全部实例移出引擎池
 	StopChain(chainId string)

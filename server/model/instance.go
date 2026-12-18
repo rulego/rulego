@@ -110,7 +110,8 @@ func ParseInstances(def *types.RuleChain) []ChainInstance {
 	}
 }
 
-// HasInstances 链是否带实例。带实例时链本身不运行，只有实例运行
+// HasInstances 链是否带实例。带实例时端点只在实例上运行，链本身只作为承接按链 id
+// 执行的默认执行器常驻
 func HasInstances(def *types.RuleChain) bool {
 	return len(ParseInstances(def)) > 0
 }
