@@ -17,6 +17,7 @@
 package types
 
 import (
+	"context"
 	"math"
 	"strings"
 	"time"
@@ -27,6 +28,43 @@ import (
 // OnDebug is a global debug callback function for nodes.
 // OnDebug 是节点的全局调试回调函数。
 var OnDebug func(ruleChainId string, flowType string, nodeId string, msg RuleMsg, relationType string, err error)
+
+// StateQuery is what a StateProvider receives to resolve a scope: the chain
+// vars bound to the engine and the metadata of the message being processed.
+// Fields may be added without breaking implementations.
+// StateQuery 是 StateProvider 解析作用域时的输入：引擎绑定的链变量与当前消息的
+// 元数据。后续可以追加字段而不破坏实现方。
+type StateQuery struct {
+	// Vars are the chain vars, with instance vars merged in for an instance engine.
+	// Vars 是链变量，实例引擎已合并实例参数。
+	Vars map[string]string
+	// Metadata is the read-only view of the message metadata; it must not be modified.
+	// Metadata 是当前消息元数据的只读视图，不得修改。
+	Metadata map[string]string
+}
+
+// StateProvider feeds a host-defined expression scope with external state,
+// such as an in-memory snapshot the host keeps fresh. The host names the scope
+// at registration (see Config.StateScopes) and decides how to resolve the
+// entity from the StateQuery: the framework reserves no key and sets no
+// priority between vars and metadata.
+// StateProvider 为宿主自定义的表达式作用域提供外部状态（如宿主维护的内存快照）。
+// 作用域名由宿主注册时指定（见 Config.StateScopes），实体如何从 StateQuery 里识别
+// 由实现决定：框架不设保留键、不规定 vars 与 metadata 的优先级。
+//
+// Get runs while the engine builds each node's expression env, so it must be an
+// in-memory lookup; I/O here stalls the chain. A miss returns nil or an empty
+// map rather than an error — the scope is then empty and expressions resolve
+// its keys to null. The returned map is shared read-only by every node that
+// processes the message and must never be modified afterwards: publish a new
+// map on change, since in-flight executions may still hold the previous one.
+// Get 在引擎构建每个节点的表达式环境时调用，必须是内存查表，做 I/O 会拖慢整条链。
+// 缺值返回 nil 或空 map 而不是报错——此时作用域为空，表达式取其键得 null。
+// 返回的 map 被处理该消息的所有节点只读共享，返回后不得再修改：变更时发布新 map，
+// 在途的执行可能还持有上一份。
+type StateProvider interface {
+	Get(ctx context.Context, q StateQuery) map[string]any
+}
 
 // Config defines the configuration for the rule engine.
 // Config 定义规则引擎的配置。
@@ -291,6 +329,19 @@ type Config struct {
 	//	memCache := cache.NewMemoryCache(time.Minute * 10)
 	//	config := NewConfig(WithCache(memCache))
 	Cache Cache
+	//	StateScopes registers host-defined expression scopes, keyed by scope name
+	//	(host's choice). Expressions, JS scripts and component fields that
+	//	evaluate `${}` per message (the same fields that resolve `${metadata.x}`)
+	//	read `name.x` live at evaluation time, so a snapshot swap is visible to
+	//	the next message without reload. Config strings replaced at init only
+	//	know global/vars/ruleChain: `${name.x}` there stays as literal text,
+	//	same as `${metadata.x}`. A scope named like a metadata key wins over it.
+	//	StateScopes 注册宿主自定义的表达式作用域，键=作用域名（宿主自定）。表达式、
+	//	JS 脚本以及运行期求值 `${}` 的组件字段（即能解析 `${metadata.x}` 的那些字段）在
+	//	求值时实时读 `name.x`，快照置换后下一条消息即见，无需重载。初始化期替换的
+	//	配置串只认 global/vars/ruleChain，其中的 `${name.x}` 与 `${metadata.x}` 一样
+	//	原样保留。作用域与 metadata 键同名时以作用域为准。
+	StateScopes map[string]StateProvider
 }
 
 // RegisterUdf registers a custom function. Function names can be repeated for different script types.

@@ -31,6 +31,9 @@ import (
 // Ensuring DefaultRuleContext implements types.RuleContext interface.
 var _ types.RuleContext = (*DefaultRuleContext)(nil)
 
+// Ensuring DefaultRuleContext implements types.StateScopeSource interface.
+var _ types.StateScopeSource = (*DefaultRuleContext)(nil)
+
 // GetEnv 获取环境变量和元数据
 func (ctx *DefaultRuleContext) getEnv(msg types.RuleMsg, useMetadata bool, nodeIds ...string) map[string]interface{} {
 	// 预分配合适大小的map，减少扩容开销
@@ -42,8 +45,8 @@ func (ctx *DefaultRuleContext) getEnv(msg types.RuleMsg, useMetadata bool, nodeI
 
 	evn := make(map[string]interface{}, capacity)
 
-	if ctx.Config().Properties != nil {
-		evn[types.Global] = ctx.Config().Properties.Values()
+	if ctx.config.Properties != nil {
+		evn[types.Global] = ctx.config.Properties.Values()
 	}
 	if ctx.ruleChainCtx != nil {
 		evn[types.Vars] = ctx.ruleChainCtx.vars
@@ -68,6 +71,7 @@ func (ctx *DefaultRuleContext) getEnv(msg types.RuleMsg, useMetadata bool, nodeI
 	}
 
 	// 处理metadata - 使用零拷贝ForEach优化
+	var metadata map[string]string
 	if msg.Metadata != nil {
 		if useMetadata {
 			// 使用零拷贝ForEach将metadata键值对添加到环境变量中
@@ -76,10 +80,53 @@ func (ctx *DefaultRuleContext) getEnv(msg types.RuleMsg, useMetadata bool, nodeI
 				return true // continue iteration
 			})
 		}
-		evn[types.MetadataKey] = msg.Metadata.GetReadOnlyValues()
+		metadata = msg.Metadata.GetReadOnlyValues()
+		evn[types.MetadataKey] = metadata
+	}
+
+	// 宿主状态作用域在 metadata 展开之后注入：与 metadata 键同名时以作用域为准
+	if len(ctx.config.StateScopes) > 0 {
+		for name, v := range ctx.resolveStateScopes(msg, ctx.chainVars()) {
+			evn[name] = v
+		}
 	}
 
 	return evn
+}
+
+// StateScopes 实现 types.StateScopeSource：当前节点正在处理的消息的宿主状态作用域值
+func (ctx *DefaultRuleContext) StateScopes() map[string]interface{} {
+	return ctx.resolveStateScopes(ctx.inMsg, ctx.chainVars())
+}
+
+func (ctx *DefaultRuleContext) chainVars() map[string]string {
+	if ctx.ruleChainCtx == nil {
+		return nil
+	}
+	return ctx.ruleChainCtx.vars
+}
+
+// resolveStateScopes 当前消息的宿主状态作用域值，表达式环境与脚本引擎共用这一处解析。
+// provider 缺值按空作用域处理，表达式取其键得 null 而不报错
+func (ctx *DefaultRuleContext) resolveStateScopes(msg types.RuleMsg, vars map[string]string) map[string]any {
+	var metadata map[string]string
+	if msg.Metadata != nil {
+		metadata = msg.Metadata.GetReadOnlyValues()
+	}
+	evalCtx := ctx.context
+	if evalCtx == nil {
+		evalCtx = context.Background()
+	}
+	query := types.StateQuery{Vars: vars, Metadata: metadata}
+	scopes := make(map[string]any, len(ctx.config.StateScopes))
+	for name, p := range ctx.config.StateScopes {
+		v := p.Get(evalCtx, query)
+		if v == nil {
+			v = map[string]any{}
+		}
+		scopes[name] = v
+	}
+	return scopes
 }
 
 // GetEnv 获取环境变量和元数据，支持跨节点取值
@@ -452,6 +499,9 @@ type DefaultRuleContext struct {
 	context context.Context
 	// Configuration settings for the rule engine.
 	config types.Config
+	// inMsg 当前节点正在处理的消息。StateScopes() 据此解析宿主状态作用域：JS 这类
+	// 脚本引擎只拿到函数实参，读不到正在处理的消息
+	inMsg types.RuleMsg
 	// Context of the root rule chain.
 	ruleChainCtx *RuleChainCtx
 	// Context of the previous node.
@@ -795,6 +845,7 @@ func (ctx *DefaultRuleContext) TellNext(msg types.RuleMsg, relationTypes ...stri
 
 func (ctx *DefaultRuleContext) TellSelf(msg types.RuleMsg, delayMs int64) {
 	time.AfterFunc(time.Millisecond*time.Duration(delayMs), func() {
+		ctx.inMsg = msg
 		ctx.self.OnMsg(ctx, msg)
 	})
 }
@@ -1708,6 +1759,7 @@ func (ctx *DefaultRuleContext) tellNext(msg types.RuleMsg, nextNode types.NodeCt
 	}
 	// AroundAop 已经执行节点OnMsg逻辑，不在执行下面的逻辑
 	ctx.setRelationType(nextCtx, relationType)
+	nextCtx.inMsg = msg
 	nextNode.OnMsg(nextCtx, msg)
 	// 上下文取消后组件可能直接返回、不再续流：它登记的汇合不会再触发，就此结清
 	if atomic.LoadInt32(&nextCtx.joinContinuation) == 1 && ctx.GetContext() != nil && ctx.GetContext().Err() != nil {

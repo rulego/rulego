@@ -420,6 +420,20 @@ func (e *RuleEngine) Id() string {
 	return e.id
 }
 
+// validateStateScopes 作用域名与 provider 在引擎初始化处兜底：NewConfig 丢弃选项
+// 错误，直接写进 Config.StateScopes 的非法名字、缺 provider 要到这里才报得出来
+func validateStateScopes(config types.Config) error {
+	for name, p := range config.StateScopes {
+		if err := types.ValidateStateScopeName(name); err != nil {
+			return err
+		}
+		if p == nil {
+			return fmt.Errorf("state scope %q has no provider", name)
+		}
+	}
+	return nil
+}
+
 // SetConfig updates the configuration of the rule engine.
 // This should be called before initialization for best results.
 // SetConfig 更新规则引擎的配置。
@@ -505,6 +519,9 @@ func (e *RuleEngine) initBuiltinsAspects() {
 func (e *RuleEngine) initChain(def types.RuleChain) error {
 	if def.RuleChain.Disabled {
 		return types.ErrEngineDisabled
+	}
+	if err := validateStateScopes(e.Config); err != nil {
+		return err
 	}
 	if ctx, err := InitRuleChainCtx(e.Config, e.Aspects, &def, e.ruleChainPool); err == nil {
 		if e.rootRuleChainCtx != nil {

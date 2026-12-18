@@ -233,10 +233,20 @@ func (g *GojaJsEngine) Execute(ctx types.RuleContext, functionName string, argum
 
 	slot := g.vmPool.Get().(*gojaVmSlot)
 	vm := slot.vm
-	// 归还前清掉 $ctx：池化 VM 会长期持有上一条消息的 RuleContext 引用，
+	scopes := g.config.StateScopes
+	var scopeSource types.StateScopeSource
+	if ctx != nil && len(scopes) > 0 {
+		scopeSource, _ = ctx.(types.StateScopeSource)
+	}
+	// 归还前清掉 $ctx 和状态作用域：池化 VM 会长期持有上一条消息的 RuleContext 引用，
 	// 阻碍大消息 GC；ctx 为 nil 的执行读到 null 报错优于读到上一条的脏值
 	defer func() {
 		_ = vm.Set(CtxKey, nil)
+		if scopeSource != nil {
+			for name := range scopes {
+				_ = vm.Set(name, nil)
+			}
+		}
 		g.vmPool.Put(slot)
 	}()
 
@@ -247,6 +257,17 @@ func (g *GojaJsEngine) Execute(ctx types.RuleContext, functionName string, argum
 
 	// 清除上一轮迟到定时器残留的中断，否则本次执行立刻超时失败
 	vm.ClearInterrupt()
+
+	// 宿主状态作用域按消息注入，脚本里按名字直接取。没注册作用域的引擎不进这个分支
+	if scopeSource != nil {
+		values := scopeSource.StateScopes()
+		for name := range scopes {
+			// 设置失败时本次执行会读到别的值，按错误返回
+			if err := vm.Set(name, values[name]); err != nil {
+				return nil, fmt.Errorf("set state scope %s: %w", name, err)
+			}
+		}
+	}
 
 	timer := g.startTimeout(vm)
 	defer g.stopTimeout(timer)

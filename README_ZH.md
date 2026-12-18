@@ -156,6 +156,15 @@ inst, _ := rulego.Get("chainId@2")
 inst.ReloadSelf(newRuleFile)
 ```
 
+- 宿主状态作用域：注册 `StateProvider`，给宿主自定义的作用域供外部状态（如宿主维护的内存快照）。表达式、JS 脚本与运行期求值 `${}` 的组件字段实时读 `snap.x`，快照置换后下一条消息即见，无需重载：
+```go
+// Get 必须是内存查表；没有值时返回 nil（或空 map）
+config := rulego.NewConfig(types.WithStateScope("snap", myStateProvider{}))
+// exprFilter：    snap.threshold > 100
+// jsFilter：      return snap.threshold > 100;
+// flow targetId： "${snap.subChain}"
+```
+
 - 配置：[文档](https://rulego.cc/pages/config/)
 ```go
 //创建一个默认的配置

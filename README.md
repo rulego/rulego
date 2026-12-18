@@ -149,6 +149,15 @@ inst, _ := rulego.Get("chainId@2")
 inst.ReloadSelf(newRuleFile)
 ```
 
+- Host state scopes: register a `StateProvider` to feed a host-named scope with external state (e.g. an in-memory snapshot the host keeps fresh). Expressions, JS scripts and component fields that evaluate `${}` per message read `snap.x` live, so a snapshot swap is visible to the next message without reload:
+```go
+// Get must be an in-memory lookup; return nil (or an empty map) when there is no value
+config := rulego.NewConfig(types.WithStateScope("snap", myStateProvider{}))
+// exprFilter:     snap.threshold > 100
+// jsFilter:       return snap.threshold > 100;
+// flow targetId:  "${snap.subChain}"
+```
+
 - Config:[Documentation](https://rulego.cc/en/pages/config/)
 ```go
 // Create a default configuration

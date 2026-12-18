@@ -17,6 +17,8 @@
 package types
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -399,6 +401,91 @@ func WithOwner(owner string) Option {
 func WithCache(cache Cache) Option {
 	return func(c *Config) error {
 		c.Cache = cache
+		return nil
+	}
+}
+
+// reservedEnvKeys are the env keys the engine injects itself; a host scope
+// with the same name would shadow them and change what existing chains mean.
+// reservedEnvKeys 是引擎自注的表达式环境键；宿主作用域与之重名会遮蔽内置变量，
+// 改变存量链的语义。
+var reservedEnvKeys = []string{
+	Global, Vars,
+	IdKey, TsKey, DataKey, MsgKey, MetadataKey, MsgTypeKey, DataTypeKey,
+}
+
+// jsReservedWords 作用域名会成为脚本里的裸变量：撞上 JS 关键字或字面量时脚本引用不到
+var jsReservedWords = map[string]struct{}{
+	"await": {}, "break": {}, "case": {}, "catch": {}, "class": {}, "const": {}, "continue": {},
+	"debugger": {}, "default": {}, "delete": {}, "do": {}, "else": {}, "enum": {}, "export": {},
+	"extends": {}, "false": {}, "finally": {}, "for": {}, "function": {}, "if": {}, "implements": {},
+	"import": {}, "in": {}, "instanceof": {}, "interface": {}, "let": {}, "new": {}, "null": {},
+	"package": {}, "private": {}, "protected": {}, "public": {}, "return": {}, "static": {},
+	"super": {}, "switch": {}, "this": {}, "throw": {}, "true": {}, "try": {}, "typeof": {},
+	"undefined": {}, "var": {}, "void": {}, "while": {}, "with": {}, "yield": {},
+}
+
+// ValidateStateScopeName checks a host scope name: it must be an identifier the
+// engine's built-in env keys and the JS reserved words do not use, so that
+// expressions and scripts can reference it as a bare variable and it shadows
+// nothing built in. WithStateScope applies it, and so does engine init:
+// NewConfig drops option errors, so a bad name otherwise fails silently.
+// ValidateStateScopeName 校验宿主作用域名：须是标识符，且不是引擎内置环境键和 JS
+// 保留字——表达式和脚本按裸变量引用它，也不能遮蔽内置变量。WithStateScope 与引擎
+// 初始化都用它：NewConfig 丢弃选项错误，不经引擎初始化兜底时写错的名字会静默失效。
+func ValidateStateScopeName(name string) error {
+	if name == "" {
+		return errors.New("state scope name is empty")
+	}
+	if !isIdentifier(name) {
+		return fmt.Errorf("state scope name %q must be an identifier", name)
+	}
+	if _, ok := jsReservedWords[name]; ok {
+		return fmt.Errorf("state scope name %q is a JavaScript reserved word", name)
+	}
+	for _, k := range reservedEnvKeys {
+		if name == k {
+			return fmt.Errorf("state scope name %q conflicts with built-in env key", name)
+		}
+	}
+	return nil
+}
+
+// isIdentifier 字母或下划线开头，其余为字母、数字、下划线
+func isIdentifier(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case c >= '0' && c <= '9':
+			if i == 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// WithStateScope registers a host-defined expression scope fed by a
+// StateProvider (see Config.StateScopes). The name is what expressions use
+// (`name.x`); see ValidateStateScopeName for the rules it must satisfy.
+// WithStateScope 注册由 StateProvider 供数的宿主自定义表达式作用域（见
+// Config.StateScopes）。名字即表达式里的前缀（`name.x`），约束见
+// ValidateStateScopeName。
+func WithStateScope(name string, p StateProvider) Option {
+	return func(c *Config) error {
+		if err := ValidateStateScopeName(name); err != nil {
+			return fmt.Errorf("WithStateScope: %w", err)
+		}
+		if p == nil {
+			return fmt.Errorf("WithStateScope: nil provider for scope %q", name)
+		}
+		if c.StateScopes == nil {
+			c.StateScopes = make(map[string]StateProvider)
+		}
+		c.StateScopes[name] = p
 		return nil
 	}
 }

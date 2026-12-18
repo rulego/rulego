@@ -1134,6 +1134,18 @@ func WithRestoreNodes(nodes ...NodeRequest) RuleContextOption {
 	}
 }
 
+// StateScopeSource is an optional RuleContext extension: it returns the host
+// state scope values (Config.StateScopes) resolved for the message the context
+// is processing, keyed by scope name. Script engines that only receive
+// function arguments (JS nodes pass msg and metadata as values, not the
+// RuleMsg) use it to inject the scopes per execution.
+// StateScopeSource 是 RuleContext 的可选扩展：返回为当前正在处理的消息解析出的宿主
+// 状态作用域值（Config.StateScopes），键=作用域名。只拿到函数实参的脚本引擎（JS 节点
+// 传入的是 msg、metadata 的值而不是 RuleMsg）据此在每次执行时注入作用域。
+type StateScopeSource interface {
+	StateScopes() map[string]interface{}
+}
+
 // JsEngine is a JavaScript script engine interface.
 // JsEngine 是 JavaScript 脚本引擎接口。
 //
