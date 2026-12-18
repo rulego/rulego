@@ -116,6 +116,8 @@ func (ctx *DefaultRuleContext) GetEnv(msg types.RuleMsg, useMetadata bool) map[s
 type ContextObserver struct {
 	// Map of executed nodes
 	executedNodes sync.Map
+	// 本次执行里停住未向下路由的节点：以 DoOnEnd(msg, nil, "") 或 types.Suspend 结束
+	stoppedNodes sync.Map
 	// Map of input messages for each node
 	nodeInMsgList map[string][]types.WrapperMsg
 	// Map of callbacks for node completion events
@@ -219,8 +221,8 @@ func (c *ContextObserver) checkNodesDone(nodeIds ...string) bool {
 
 // joinReady 判定 join 是否满足放行条件：
 //  1. 全部前驱已送达——不连入本节点的分支不参与等待；
-//  2. LCA 子树已排空，且未送达的前驱自身及其祖先链上都没有仍可能续流的汇合节点——
-//     条件分支未执行的前驱靠这一条放行，不必等到超时。
+//  2. LCA 子树已排空，且未送达的前驱自身及其祖先链上都没有仍可能续流的汇合节点、
+//     也没有停住未向下路由的节点——条件分支未执行的前驱靠这一条放行，不必等到超时。
 func (c *ContextObserver) joinReady(joinNodeId string, item joinNodeCallback) bool {
 	if len(item.expectedFromIds) > 0 && c.allExpectedDelivered(joinNodeId, item.expectedFromIds) {
 		return true
@@ -234,12 +236,29 @@ func (c *ContextObserver) joinReady(joinNodeId string, item joinNodeCallback) bo
 			continue
 		}
 		for _, node := range item.ancestorChains[id] {
-			if c.joinLive(node) {
+			if c.joinLive(node) || c.joinStopped(node) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// joinStopped 节点是否停住未向下路由：本次执行以 DoOnEnd(msg, nil, "") 或
+// DoOnEnd(msg, nil, types.Suspend) 结束。它的分支已排空但没有完成，未送达的前驱
+// 自身或祖先链上是它时不能按"条件分支未执行"放行。标记只在本次执行内有效，登记后
+// 不清除：同一轮里的续流不占祖先计数，清掉会让 join 在续流途中按排空兜底放行；
+// 续流送达的节点按已送达处理，不受标记影响
+func (c *ContextObserver) joinStopped(nodeId string) bool {
+	_, ok := c.stoppedNodes.Load(nodeId)
+	return ok
+}
+
+// markStopped 登记停住的节点
+func (c *ContextObserver) markStopped(nodeId string) {
+	if nodeId != "" {
+		c.stoppedNodes.Store(nodeId, markTrue)
+	}
 }
 
 // joinLive 节点是否仍可能产生汇合续流：本次执行里经 TellCollect 注册过完成事件
@@ -1040,6 +1059,13 @@ func (ctx *DefaultRuleContext) wrapEndErr(err error) error {
 func (ctx *DefaultRuleContext) DoOnEnd(msg types.RuleMsg, err error, relationType string) {
 	configOnEnd := ctx.config.OnEnd
 	contextOnEnd := ctx.onEnd
+
+	// 无错误且关系类型为空或 types.Suspend：节点停住、未向下路由。先登记再结清在途
+	// 计数：结清会让子树排空，随即触发下游 join 的放行判定
+	if err == nil && (relationType == "" || relationType == types.Suspend) &&
+		ctx.self != nil && ctx.observer != nil {
+		ctx.observer.markStopped(ctx.GetSelfId())
+	}
 
 	needsCopy := configOnEnd != nil || contextOnEnd != nil
 

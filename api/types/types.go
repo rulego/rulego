@@ -146,12 +146,16 @@ import (
 //     True/False：用于过滤器和条件节点的布尔逻辑路由
 //   - Stream: Streaming data flow for real-time data processing
 //     Stream：用于实时数据处理的流式数据流
+//   - Suspend: Relation type passed to DoOnEnd when a node suspends waiting for an external
+//     trigger. Never used on connections; an empty relation type means the same
+//     Suspend：节点挂起等待外部触发时传给 DoOnEnd 的关系类型。不用在连线上，空关系类型同义
 const (
 	Success = "Success"
 	Failure = "Failure"
 	True    = "True"
 	False   = "False"
 	Stream  = "Stream"
+	Suspend = "Suspend"
 )
 
 // Flow direction types indicate the direction of message flow into and out of nodes.
@@ -975,7 +979,11 @@ type RuleContext interface {
 	GetContext() context.Context
 	// SetOnAllNodeCompleted sets the callback for when all nodes have completed execution.
 	SetOnAllNodeCompleted(onAllNodeCompleted func())
-	// DoOnEnd triggers the OnEnd callback function.
+	// DoOnEnd triggers the OnEnd callback and ends this chain branch. A nil err with an empty
+	// relationType or Suspend marks the node as suspended: the execution stops here until a
+	// later run resumes it, and a downstream join keeps waiting for it.
+	// DoOnEnd 触发 OnEnd 回调并结束此链分支。err 为 nil 且 relationType 为空或 Suspend
+	// 时节点记为挂起：本次执行到此停住，由后续执行续流，下游 join 会继续等它。
 	DoOnEnd(msg RuleMsg, err error, relationType string)
 	// SetCallbackFunc sets a callback function.
 	SetCallbackFunc(functionName string, f interface{})
