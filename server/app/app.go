@@ -416,6 +416,12 @@ func (a *App) loadConfig() error {
 			a.config.Global[k] = v
 		}
 	}
+	// 追加注入的引擎选项，配置里已有的在前；新建切片，不动宿主传入的 Config
+	if len(a.opts.EngineOptions) > 0 {
+		opts := make([]types.Option, 0, len(a.config.EngineOptions)+len(a.opts.EngineOptions))
+		opts = append(opts, a.config.EngineOptions...)
+		a.config.EngineOptions = append(opts, a.opts.EngineOptions...)
+	}
 	// 合并运行时变更（/config/global 写入的 DataDir/config.json，值覆盖文件值）。
 	// 已存在引擎的 Properties 在创建时已拷贝，不回溯更新，重启后生效
 	if err := a.loadRuntimeGlobal(); err != nil {

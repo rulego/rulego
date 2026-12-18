@@ -311,6 +311,13 @@ func (m *Manager) newUserEngine(username string) (*UserEngine, error) {
 		types.WithLogger(logger),
 		types.WithComponentsRegistry(componentRegistry),
 		types.WithNodePool(pool))
+	// 宿主注入的选项先于 initRuleConfig 应用：服务端接管的项（endpoint、locker、
+	// 调试回调等）后赋值，宿主覆盖不了
+	for _, opt := range cfg.EngineOptions {
+		if err := opt(&ruleConfig); err != nil {
+			logger.Errorf("[engine] host option of user %s: %v", username, err)
+		}
+	}
 
 	ruleStore, err := m.storeProvider.GetRuleStore(username)
 	if err != nil {

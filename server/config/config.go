@@ -86,6 +86,10 @@ type Config struct {
 	WorkerPoolMaxWorkers int `ini:"worker_pool_max_workers"`
 	// EndpointEnabled 是否启用endpoint
 	EndpointEnabled *bool `ini:"endpoint_enabled"`
+	// EngineOptions 嵌入宿主追加的引擎选项，应用到每个用户引擎的规则配置，经
+	// app.WithEngineOptions 注入。先于服务端自身的配置应用：endpoint、locker、
+	// 调试回调这些由服务端接管的项宿主覆盖不了。不从 ini 加载
+	EngineOptions []types.Option `ini:"-" json:"-"`
 	// SecretKey 密钥
 	SecretKey *string `ini:"secret_key"`
 	// EventBusChainId 核心规则链Id

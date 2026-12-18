@@ -48,6 +48,13 @@ type Options struct {
 	// Global is custom global config for embedded mode, merged with [global] section from config file (injected values override file values)
 	Global types.Properties
 
+	// EngineOptions 宿主追加的引擎选项，应用到每个用户引擎的规则配置（如注册表达式作用域）。
+	// 先于服务端自身的配置应用，宿主覆盖不了服务端接管的项
+	// EngineOptions are host-provided engine options applied to every user engine's
+	// rule config (e.g. registering an expression scope). They run before the
+	// server's own settings, so hosts cannot override what the server manages.
+	EngineOptions []types.Option
+
 	// StoreProvider 自定义存储提供者，用于注入数据库等自定义存储实现
 	// StoreProvider is a custom store provider for injecting custom storage implementations (e.g., database-backed)
 	StoreProvider store.StoreProvider
@@ -134,6 +141,15 @@ func WithGlobal(global types.Properties) Option {
 	}
 }
 
+// WithEngineOptions 追加应用到每个用户引擎规则配置的引擎选项，先于服务端自身的配置应用
+// WithEngineOptions appends engine options applied to every user engine's rule
+// config, before the server's own settings
+func WithEngineOptions(opts ...types.Option) Option {
+	return func(o *Options) {
+		o.EngineOptions = append(o.EngineOptions, opts...)
+	}
+}
+
 // WithTransportDisabled 禁用默认传输层（嵌入式模式）
 // WithTransportDisabled disables the default transport layer (embedded mode)
 func WithTransportDisabled() Option {
@@ -215,4 +231,3 @@ func WithAuthorizer(a services.Authorizer) Option {
 		o.Authorizer = a
 	}
 }
-
