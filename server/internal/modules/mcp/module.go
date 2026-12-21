@@ -153,22 +153,24 @@ type Module struct {
 	nodeSvc   services.NodeService
 	container *app.Container
 
-	mu           sync.RWMutex
-	users        map[string]*userMcpState
-	groupUsers   map[string]*userMcpState              // 分组用户的 MCP 状态
-	groups       map[string]*MCPGroup                  // 分组定义
-	toolDefs     map[string]toolDefEntry               // 工具定义缓存（名称+schema，所有用户相同）
-	userToolDefs map[string]map[string]toolDefEntry    // 每个用户的工具 handler（username -> toolName -> entry）
+	mu            sync.RWMutex
+	users         map[string]*userMcpState
+	groupUsers    map[string]*userMcpState           // 分组用户的 MCP 状态
+	groups        map[string]*MCPGroup               // 分组定义
+	toolDefs      map[string]toolDefEntry            // 工具定义缓存（名称+schema，所有用户相同）
+	userToolDefs  map[string]map[string]toolDefEntry // 每个用户的工具 handler（username -> toolName -> entry）
+	ruleApiLoaded map[string]bool                    // 已装载内置管理工具的用户
 }
 
 // New 创建 mcp 模块
 func New() *Module {
 	return &Module{
-		users:        make(map[string]*userMcpState),
-		groupUsers:   make(map[string]*userMcpState),
-		groups:       make(map[string]*MCPGroup),
-		toolDefs:     make(map[string]toolDefEntry),
-		userToolDefs: make(map[string]map[string]toolDefEntry),
+		users:         make(map[string]*userMcpState),
+		groupUsers:    make(map[string]*userMcpState),
+		groups:        make(map[string]*MCPGroup),
+		toolDefs:      make(map[string]toolDefEntry),
+		userToolDefs:  make(map[string]map[string]toolDefEntry),
+		ruleApiLoaded: make(map[string]bool),
 	}
 }
 
@@ -363,7 +365,7 @@ func (m *Module) DeleteTools(username string, names ...string) {
 
 // LoadTools 加载用户的工具
 func (m *Module) LoadTools(username string) {
-	if !m.cfg.MCP.Enable {
+	if m.cfg == nil || !m.cfg.MCP.Enable {
 		return
 	}
 	state, err := m.getOrCreateState(username)
@@ -373,6 +375,12 @@ func (m *Module) LoadTools(username string) {
 
 	// 默认端点固定加载管理 API 工具
 	m.addRuleApiTools(state, username)
+	m.mu.Lock()
+	if m.ruleApiLoaded == nil {
+		m.ruleApiLoaded = make(map[string]bool)
+	}
+	m.ruleApiLoaded[username] = true
+	m.mu.Unlock()
 }
 
 // AddToolsFromChain 从规则链定义添加工具
@@ -493,6 +501,10 @@ func (m *Module) componentToolHandler(componentType string) func(ctx context.Con
 		username := getUsernameFromCtx(ctx)
 		if username == "" {
 			return nil, errors.New("username not found in context")
+		}
+		// 组件执行等同规则执行，走与管理面相同的授权器，避免 apiKey 通道绕过三档角色模型
+		if err := m.mcpAuthorize(username, constants.ResourceRule, "execute"); err != nil {
+			return nil, err
 		}
 		ue, err := m.engineMgr.GetOrCreate(username)
 		if err != nil {
@@ -723,6 +735,10 @@ func (m *Module) ruleChainToolHandler(chainId string) func(ctx context.Context, 
 		if username == "" {
 			return nil, errors.New("username not found in context")
 		}
+		// 链工具直接执行规则链，与 execute_rule_chain 同权限要求
+		if err := m.mcpAuthorize(username, constants.ResourceRule, "execute"); err != nil {
+			return nil, err
+		}
 		ue, err := m.engineMgr.GetOrCreate(username)
 		if err != nil {
 			return nil, err
@@ -754,7 +770,6 @@ func (m *Module) ruleChainToolHandler(chainId string) func(ctx context.Context, 
 		return mcp.NewToolResultText(result), resultErr
 	}
 }
-
 
 // --- Management API Tools ---
 
@@ -1370,26 +1385,44 @@ func (m *Module) ListToolDefinitions() ([]types.MCPToolDefinition, error) {
 	return result, nil
 }
 
+// lookupTool 按调用方 username 查找 per-user handler。
+// username 非空时绝不回退到全局 toolDefs：全局 handler 绑定的是启动时注册配置用户的
+// 闭包，回退会让其他租户以该用户身份执行工具。username 为空仅兼容旧调用。
+func (m *Module) lookupTool(username, toolName string) (toolDefEntry, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if username != "" {
+		userDefs, exists := m.userToolDefs[username]
+		if !exists {
+			return toolDefEntry{}, false
+		}
+		entry, ok := userDefs[toolName]
+		return entry, ok
+	}
+	entry, ok := m.toolDefs[toolName]
+	return entry, ok
+}
+
+// ruleApiToolsLoaded 判断用户是否已装载内置管理工具（LoadTools）。
+func (m *Module) ruleApiToolsLoaded(username string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ruleApiLoaded[username]
+}
+
 // CallTool 实现 types.MCPToolProvider 接口。
 // 优先使用 context 中的 username 查找该用户的 handler，避免多用户闭包覆盖问题。
 func (m *Module) CallTool(ctx context.Context, toolName string, args map[string]interface{}) (string, error) {
 	// 优先从 context 获取 username，查找 per-user handler
 	username := getUsernameFromCtx(ctx)
 
-	m.mu.RLock()
-	var entry toolDefEntry
-	var ok bool
-	if username != "" {
-		if userDefs, exists := m.userToolDefs[username]; exists {
-			entry, ok = userDefs[toolName]
-		}
+	entry, ok := m.lookupTool(username, toolName)
+	if !ok && username != "" && !m.ruleApiToolsLoaded(username) {
+		// 运行期创建的用户不在启动配置 Users 中，首次调用按需装载其专属管理工具，
+		// 让 handler 绑定到调用方自己的租户与角色
+		m.LoadTools(username)
+		entry, ok = m.lookupTool(username, toolName)
 	}
-	// 回退到全局 toolDefs（兼容无 username 的调用场景）
-	if !ok {
-		entry, ok = m.toolDefs[toolName]
-	}
-	m.mu.RUnlock()
-
 	if !ok {
 		return "", fmt.Errorf("MCP tool not found: %s", toolName)
 	}
