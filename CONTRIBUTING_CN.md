@@ -83,7 +83,7 @@ rulego
 - 所有支持Go语言的操作系统。
 
 #### 4.2.2 编译环境信息
-- Go版本：v1.20+（server 模块：v1.25+）
+- Go版本：v1.20+（server 模块：v1.26+）
 - Git：[下载Git](https://git-scm.com/downloads)
 
 #### 4.2.3 GO环境变量设置（可选）

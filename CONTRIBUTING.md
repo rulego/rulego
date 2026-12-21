@@ -84,7 +84,7 @@ We are committed to providing an open and inclusive community environment. Pleas
 - All operating systems that support the Go language.
 
 #### 4.2.2 Compilation Environment Information
-- Go version: v1.20+ (server module: v1.25+)
+- Go version: v1.20+ (server module: v1.26+)
 - Git: [Download Git](https://git-scm.com/downloads).
 
 #### 4.2.3 GO Environment Variable Settings (Optional)
