@@ -72,7 +72,7 @@ type RestApiCallNodeConfiguration struct {
 	Body string `json:"body" label:"Body" desc:"Custom request body template, supports ${msg.xxx} variables. Defaults to msg JSON when empty"`
 	//ReadTimeoutMs 超时，单位毫秒，默认0:不限制
 	ReadTimeoutMs int `json:"readTimeoutMs" label:"Timeout (ms)" desc:"Request timeout in milliseconds, default 2000"`
-	//禁用证书验证
+	//InsecureSkipVerify 跳过 HTTPS 证书验证，默认 false；自签证书场景显式设为 true
 	InsecureSkipVerify bool `json:"insecureSkipVerify" label:"Skip TLS Verify" desc:"Set to true to skip HTTPS certificate verification"`
 	//MaxParallelRequestsCount 连接池大小，默认2000。0代表不限制
 	MaxParallelRequestsCount int `json:"maxParallelRequestsCount" label:"Max Parallel Requests" desc:"Connection pool size, default 2000, 0 for unlimited"`
@@ -230,7 +230,7 @@ func (x *RestApiCallNode) New() types.Node {
 		MaxParallelRequestsCount: 2000,
 		ReadTimeoutMs:            2000,
 		Headers:                  headers,
-		InsecureSkipVerify:       true,
+		InsecureSkipVerify:       false,
 	}
 	return &RestApiCallNode{Config: config}
 }

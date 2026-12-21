@@ -46,7 +46,7 @@ func TestRestApiCallNode(t *testing.T) {
 			"requestMethod":            "POST",
 			"maxParallelRequestsCount": 2000,
 			"readTimeoutMs":            2000,
-			"insecureSkipVerify":       true,
+			"insecureSkipVerify":       false,
 			"headers":                  headers,
 		}, Registry)
 	})
@@ -421,4 +421,29 @@ func TestRestApiCallNodeReadTimeoutDefault(t *testing.T) {
 	})
 	assert.Nil(t, err)
 	assert.Equal(t, 0, nodeExplicitZero.(*RestApiCallNode).Config.ReadTimeoutMs)
+}
+
+// 默认必须校验 HTTPS 证书（CWE-295）；自签场景显式 insecureSkipVerify=true 才跳过
+func TestRestApiCallNodeTLSVerifyDefault(t *testing.T) {
+	config := types.NewConfig()
+
+	node := (&RestApiCallNode{}).New()
+	err := node.Init(config, types.Configuration{
+		"restEndpointUrlPattern": "https://127.0.0.1:1/test",
+	})
+	assert.Nil(t, err)
+	restNode := node.(*RestApiCallNode)
+	assert.Equal(t, false, restNode.Config.InsecureSkipVerify)
+	transport := restNode.httpClient.Transport.(*http.Transport)
+	assert.NotNil(t, transport.TLSClientConfig)
+	assert.Equal(t, false, transport.TLSClientConfig.InsecureSkipVerify)
+
+	skipNode := (&RestApiCallNode{}).New()
+	err = skipNode.Init(config, types.Configuration{
+		"restEndpointUrlPattern": "https://127.0.0.1:1/test",
+		"insecureSkipVerify":     true,
+	})
+	assert.Nil(t, err)
+	skipTransport := skipNode.(*RestApiCallNode).httpClient.Transport.(*http.Transport)
+	assert.Equal(t, true, skipTransport.TLSClientConfig.InsecureSkipVerify)
 }

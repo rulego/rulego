@@ -173,11 +173,7 @@ func (x *SendEmailNode) SendEmailWithTls(ctx types.RuleContext, ruleMsg types.Ru
 		return err
 	}
 	// TLS
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         host,
-	}
-	conn = tls.Client(conn, tlsConfig)
+	conn = tls.Client(conn, x.tlsConfig(host))
 	if err != nil {
 		return err
 	}
@@ -228,13 +224,22 @@ func (x *SendEmailNode) SendEmailWithTls(ctx types.RuleContext, ruleMsg types.Ru
 
 // SendEmailConfiguration 配置
 type SendEmailConfiguration struct {
-	SmtpHost       string `json:"smtpHost" label:"SMTP Host" desc:"SMTP server address" required:"true"`
-	SmtpPort       int    `json:"smtpPort" label:"SMTP Port" desc:"SMTP server port, default 25"`
-	Username       string `json:"username" label:"Username" desc:"SMTP authentication username"`
-	Password       string `json:"password" label:"Password" desc:"SMTP authentication password"`
-	EnableTls      bool   `json:"enableTls" label:"Enable TLS" desc:"Enable TLS encryption"`
-	Email          Email  `json:"email" label:"Email" desc:"Email content configuration"`
-	ConnectTimeout int    `json:"connectTimeout" label:"Connect Timeout (s)" desc:"SMTP connection timeout in seconds"`
+	SmtpHost           string `json:"smtpHost" label:"SMTP Host" desc:"SMTP server address" required:"true"`
+	SmtpPort           int    `json:"smtpPort" label:"SMTP Port" desc:"SMTP server port, default 25"`
+	Username           string `json:"username" label:"Username" desc:"SMTP authentication username"`
+	Password           string `json:"password" label:"Password" desc:"SMTP authentication password"`
+	EnableTls          bool   `json:"enableTls" label:"Enable TLS" desc:"Enable TLS encryption"`
+	InsecureSkipVerify bool   `json:"insecureSkipVerify" label:"Skip TLS Verify" desc:"Set to true to skip TLS certificate verification"`
+	Email              Email  `json:"email" label:"Email" desc:"Email content configuration"`
+	ConnectTimeout     int    `json:"connectTimeout" label:"Connect Timeout (s)" desc:"SMTP connection timeout in seconds"`
+}
+
+// tlsConfig 构造 SMTP TLS 配置，默认校验服务端证书
+func (x *SendEmailNode) tlsConfig(host string) *tls.Config {
+	return &tls.Config{
+		InsecureSkipVerify: x.Config.InsecureSkipVerify,
+		ServerName:         host,
+	}
 }
 
 // SendEmailNode 通过SMTP服务器发送邮消息

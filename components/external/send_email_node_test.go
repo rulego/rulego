@@ -212,3 +212,33 @@ func TestSendEmailNode(t *testing.T) {
 	})
 
 }
+
+// 默认校验 TLS 证书（CWE-295）；insecureSkipVerify=true 时显式跳过
+func TestSendEmailNodeTLSVerifyConfig(t *testing.T) {
+	base := types.Configuration{
+		"smtpHost":  "smtp.example.com",
+		"smtpPort":  465,
+		"enableTls": true,
+		"email": types.Configuration{
+			"from":    "from@example.com",
+			"to":      "to@example.com",
+			"subject": "subject",
+			"body":    "body",
+		},
+	}
+
+	node := (&SendEmailNode{}).New()
+	err := node.Init(types.NewConfig(), base)
+	assert.Nil(t, err)
+	assert.Equal(t, false, node.(*SendEmailNode).Config.InsecureSkipVerify)
+	tlsCfg := node.(*SendEmailNode).tlsConfig("smtp.example.com")
+	assert.Equal(t, false, tlsCfg.InsecureSkipVerify)
+	assert.Equal(t, "smtp.example.com", tlsCfg.ServerName)
+
+	base["insecureSkipVerify"] = true
+	skipNode := (&SendEmailNode{}).New()
+	err = skipNode.Init(types.NewConfig(), base)
+	assert.Nil(t, err)
+	assert.Equal(t, true, skipNode.(*SendEmailNode).Config.InsecureSkipVerify)
+	assert.Equal(t, true, skipNode.(*SendEmailNode).tlsConfig("smtp.example.com").InsecureSkipVerify)
+}
