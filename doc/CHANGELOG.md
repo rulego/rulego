@@ -1,5 +1,49 @@
 # CHANGELOG
 
+# [v1.1.0] 2026/12/21
+### rulego-core
+- feat(engine): 新增 `WithVars` 选项——同一份规则链定义按不同参数运行多个独立实例：参数在初始化前合并进 `configuration.vars`（同名覆盖），`ruleChain.id` 归一为引擎 id，`${vars.xxx}` 缺值初始化报错；新增 `types.InstanceVars` 扩展接口与 `utils/dsl` 实例绑定
+- feat(engine): 新增宿主状态作用域 `StateScopes` 配置与 `StateProvider` SPI（`types.WithStateScope`）——表达式、JS 脚本及运行期 `${}` 组件字段实时读取宿主维护的外部状态，作用域名经 `ValidateStateScopeName` 校验
+- perf(js): 按源码 hash 跨引擎共享已编译的脚本程序
+- feat(api): 新增 `types.Suspend` 关系类型——节点挂起（`DoOnEnd` 空 relationType 或 `Suspend`）时下游 join 继续等待，不再按跳过放行
+- fix(engine): 嵌套 join 提前完成与提前放行修复（#137）——链完成回调等到 join 续流结束，collect 续流计入在途分支，挂起分支保持等待
+- fix(engine): 重载时保留链资源注册表，`ref://` 同链解析在重新部署后仍然生效
+- fix(endpoint): 共享 rest 路由在借用方关闭时重建路由表，不再重启整个 server (#129)；WebSocket 等自定义 handler 路由随重建回放
+- fix(delay): 覆盖模式不再把新消息存入已投递的消息 id (#132)（贡献：@tejendra13pat）
+- fix(dbClient): `opType: AUTO` 按自动探测处理 (#130)（贡献：@tejendra13pat）
+- fix(components): restApiCall 与 sendEmail 默认校验 TLS 证书 (#138)；sendEmail 新增 `insecureSkipVerify` 配置，restApiCall 的 `insecureSkipVerify` 默认值改为 false
+### rulego-components
+- feat(file): 文件读写节点新增可选 `rootDir` 路径约束，限制解析后的路径必须落在指定根目录内
+- feat(redis): x/redisClient 新增 `timeoutSeconds`，适配高延迟链路的大批量流水线
+- fix(fasthttp): 借用方关闭时重建共享路由表而不重启 server (#129)
+- fix(kafka): sarama 升级 v1.62.0，约束 ApiVersions 握手内存分配（需 Go 1.26.0）
+- build: streamsql 升级 v1.3.1
+### rulego-components-ai
+- feat(agent): 工具图片直达多模态主模型；doomloop 同参重复按结果判定
+- feat(agent): 显式图片一律透传多模态，ai/agent 新增 `images` 预置图片配置
+- feat(agent): 删除 `visionModel` 配置，工具图片改为拒图自动降级——模型拒绝（4xx，非鉴权/限流）时同一轮去图重发一次，并登记 30 分钟内不再附图
+- feat(mcp): 远程 MCP 调用超时放宽至 420s
+- fix(mcp): 远程 MCP 传输失败重建连接重试一次（超时 300s）
+- fix(browseruse): 提高 chromedp WSURL 读取超时，规避慢启动时上游 Allocate 数据竞争
+- chore: 升级 Go 1.26 并升级依赖修复安全告警（main 已提交，server v1.0.1 仍固定在 c5844ce）
+### rulego-server
+- feat(server): 规则链多实例——实例参数内嵌 `additionalInfo.instances`，运行身份 `链id@键`；新增实例 CRUD/启停、分页关键字检索与运行统计、批量创建接口（`/rules/:id/instances`、`/rules/:id/instances-batch`）及临时变量试跑 `/rules/:id/try/:msgType`；带实例的链常驻默认执行器（端点关闭），按链 id 执行/子链调用/状态查询继续可用
+- feat(server): 实例运行与试跑日志归档到基础链 id（记 `instanceKey`/`source` 标记），调试日志查询 `scope=all` 聚合实例与试跑来源并支持筛选
+- feat(server): 实例增删改保持链的上线状态（删除最后一个实例时链下线）；校验与试跑关闭端点无副作用；实例必填变量缺省回落链默认值
+- feat(server): 规则链列表摘要携带声明的 `varKeys`，标记可实例化模板链
+- feat(server): 可嵌入 SPI——`app.WithEngineOptions`、`RouteContributor`（模块自有 HTTP 路由）、导出 `server/utils`（`IsSafeId`/`MaskedValue`/`WriteFileAtomic`）
+- feat(server): 保存前完整构建校验 DSL，坏 DSL 不再落库污染存储
+- feat(server): 一键部署——Docker/Compose、Helm chart、K8s all-in-one 清单、裸机 `install.sh` 与发版流水线（多架构镜像、OCI chart、Release 附件、可选阿里云镜像）；支持 `RULEGO_*` 环境变量覆盖配置、无鉴权 `/api/v1/ping` 探活、版本号注入
+- fix(security): 首次启动自动生成并持久化默认密钥（JWT secret、内置账号 API Key），公开默认值自动轮换 (#133/#134)；管理面 API 与 MCP 强制同源，仅放行同源与 `cors_origins` 白名单 (#135)；MCP 组件/链工具强制鉴权并修正 CallTool 按租户隔离；全局技能写权限收归管理员、zip 解压路径校验加固（报告与复验：Qedix by Qohere，@qedix — https://qedix.qohere.ai）
+- fix(server): MCP 分组状态构建移出模块锁，修复规则 API 工具注册自死锁 `m.mu` (#136)
+- ci: server 构建/测试迁移至 Go 1.26；Docker registry 登录改由 job env 门控
+- chore(server): 依赖 rulego-components 49fa207、rulego-components-ai c5844ce
+### rulego-editor
+- feat: 左 dock 跨链搜索面板（支持配置值搜索）与右键菜单打磨
+- feat: 左侧面板收起后可恢复（画布左缘把手 / Ctrl+B / 重置布局命令）；内嵌 webview 下 ESC 退出原生全屏
+- fix: 可视化条件表达式改生成中缀运算符并识别变量引用 (#131)
+- chore: 用户手册 PDF 不再随发布包分发
+
 # [v1.0.0] 2026/10/14
 > 首个 1.0 大版本，包含 v0.37.2、v0.37.3、v0.38.0 三个中间版本的累积更新
 ### rulego-core
