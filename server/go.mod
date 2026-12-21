@@ -8,7 +8,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.2.2
 	github.com/julienschmidt/httprouter v1.3.0
 	github.com/mark3labs/mcp-go v0.44.0
-	github.com/rulego/rulego v1.0.1-0.20261218173332-1bef5cb88808
+	github.com/rulego/rulego v1.0.1
 	github.com/rulego/rulego-components v1.0.1-0.20261220162049-49fa2074f254
 	github.com/rulego/rulego-components-ai v1.0.1-0.20261221012531-c5844cedcf18
 	github.com/rulego/rulego-components-ci v1.0.0

@@ -246,6 +246,7 @@ github.com/docker/go-units v0.5.0/go.mod h1:fgPhTUdO+D/Jk86RDLlptpiXQzgHJF7gydDD
 github.com/dop251/goja v0.0.0-20211022113120-dc8c55024d06/go.mod h1:R9ET47fwRVRPZnOGvHxxhuZcbrMCuiqOz3Rlrh4KSnk=
 github.com/dop251/goja v0.0.0-20231024180952-594410467bc6 h1:U9bRrSlYCu0P8hMulhIdYpr5HUao66tKPdNgD88Zi5M=
 github.com/dop251/goja v0.0.0-20231024180952-594410467bc6/go.mod h1:QMWlm50DNe14hD7t24KEqZuUdC9sOTy8W6XbCU1mlw4=
+github.com/dop251/goja v0.0.0-20261220122146-9812e7653544/go.mod h1:L1yoLBco9M3b2Gdh1UZHg+BIePeAdV1bwknaLLxAgoc=
 github.com/dop251/goja_nodejs v0.0.0-20210225215109-d91c329300e7/go.mod h1:hn7BA7c8pLvoGndExHudxTDKZ84Pyvv+90pbBjbTz0Y=
 github.com/dop251/goja_nodejs v0.0.0-20211022123610-8dd9abb0616d/go.mod h1:DngW8aVqWbuLRMHItjPUyqdj+HWPvnQe8V8y1nDpIbM=
 github.com/dustin/go-humanize v1.0.0/go.mod h1:HtrtbFcZ19U5GC7JDqmcUSB87Iq5E25KnS6fMYU6eOk=
@@ -672,6 +673,8 @@ github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7
 github.com/rollbar/rollbar-go v1.0.2/go.mod h1:AcFs5f0I+c71bpHlXNNDbOWJiKwjFDtISeXco0L5PKQ=
 github.com/rulego/rulego v1.0.1-0.20261218173332-1bef5cb88808 h1:pUv84UwvJ5mbSuHiSHUOKCBfysGBKVrQX35XcssMegs=
 github.com/rulego/rulego v1.0.1-0.20261218173332-1bef5cb88808/go.mod h1:C+5ohZtTIBNB4l1UY3aVLX+OKAXOHbryRn0I3+no8cs=
+github.com/rulego/rulego v1.0.1 h1:jlsSd8dzjDcusm8FJcPdoUrjyCfynNV7gBmBMg/RShU=
+github.com/rulego/rulego v1.0.1/go.mod h1:C+5ohZtTIBNB4l1UY3aVLX+OKAXOHbryRn0I3+no8cs=
 github.com/rulego/rulego-components v1.0.1-0.20261220162049-49fa2074f254 h1:d/xXT5/Di3AumGXs2da1eGXWAfK5ZwHLwH/l+Jykb3Y=
 github.com/rulego/rulego-components v1.0.1-0.20261220162049-49fa2074f254/go.mod h1:Xs8zqrEwEWAQ+lUigd9KvD9yOMSrTL0Xa5WQXrY3+n0=
 github.com/rulego/rulego-components-ai v1.0.1-0.20261220082601-420f431a46de h1:Pbccee9jw/4ZOiBjYvpDBN0hI6JGrRwDyuJ6mnP20cU=
