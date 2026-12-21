@@ -327,8 +327,11 @@ func collectVarRefs(value interface{}, referenced map[string]bool) {
 	case string:
 		for _, m := range varsRefRegex.FindAllStringSubmatch(v, -1) {
 			// 只统计 vars. 前缀的键，msg./global. 等不是实例变量
-			if name, ok := strings.CutPrefix(strings.TrimSpace(m[1]), types.Vars+"."); ok && name != "" {
-				referenced[name] = true
+			// strings.CutPrefix 是 go1.20 API，引擎保持 go1.18 可编译，手写前缀裁剪
+			s := strings.TrimSpace(m[1])
+			p := types.Vars + "."
+			if strings.HasPrefix(s, p) && len(s) > len(p) {
+				referenced[s[len(p):]] = true
 			}
 		}
 	case map[string]interface{}:

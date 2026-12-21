@@ -64,7 +64,7 @@ const (
 var udfProgramCache sync.Map
 
 // udfProgramCacheSize 当前缓存条目数
-var udfProgramCacheSize atomic.Int64
+var udfProgramCacheSize int64
 
 // udfProgramCacheMax 缓存条目上限。UDF 热更会不断产生新键，超限整体清空。
 const udfProgramCacheMax = 1024
@@ -80,15 +80,15 @@ func compileProgramCached(name, src string) (*goja.Program, error) {
 	if err != nil {
 		return nil, err
 	}
-	if udfProgramCacheSize.Load() >= udfProgramCacheMax {
+	if atomic.LoadInt64(&udfProgramCacheSize) >= udfProgramCacheMax {
 		udfProgramCache.Range(func(k, _ any) bool {
 			udfProgramCache.Delete(k)
 			return true
 		})
-		udfProgramCacheSize.Store(0)
+		atomic.StoreInt64(&udfProgramCacheSize, 0)
 	}
 	udfProgramCache.Store(key, p)
-	udfProgramCacheSize.Add(1)
+	atomic.AddInt64(&udfProgramCacheSize, 1)
 	return p, nil
 }
 
