@@ -26,7 +26,7 @@ import (
 func (s *Server) registerSkillRoutes(ep endpointApi.HttpEndpoint) {
 	base := s.apiBasePath()
 
-	ep.GET(endpoint.NewRouter().From(base + "/skills").Process(s.authWithPermission("skill", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/skills").Process(s.authWithPermission(constants.ResourceSkill, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		skillSvc, ok := getService[services.SkillService](s, exchange, services.KeySkillService)
 		if !ok {
 			return false
@@ -54,7 +54,7 @@ func (s *Server) registerSkillRoutes(ep endpointApi.HttpEndpoint) {
 		return true
 	}).End())
 
-	ep.GET(endpoint.NewRouter().From(base + "/skills/:id").Process(s.authWithPermission("skill", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/skills/:id").Process(s.authWithPermission(constants.ResourceSkill, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		skillSvc, ok := getService[services.SkillService](s, exchange, services.KeySkillService)
 		if !ok {
 			return false
@@ -78,7 +78,7 @@ func (s *Server) registerSkillRoutes(ep endpointApi.HttpEndpoint) {
 		return true
 	}).End())
 
-	ep.POST(endpoint.NewRouter().From(base + "/skills").Process(s.authWithPermission("skill", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/skills").Process(s.authWithPermission(constants.ResourceSkill, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		skillSvc, ok := getService[services.SkillService](s, exchange, services.KeySkillService)
 		if !ok {
 			return false
@@ -111,7 +111,7 @@ func (s *Server) registerSkillRoutes(ep endpointApi.HttpEndpoint) {
 		return true
 	}).End())
 
-	ep.PUT(endpoint.NewRouter().From(base + "/skills/:id").Process(s.authWithPermission("skill", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.PUT(endpoint.NewRouter().From(base + "/skills/:id").Process(s.authWithPermission(constants.ResourceSkill, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		skillSvc, ok := getService[services.SkillService](s, exchange, services.KeySkillService)
 		if !ok {
 			return false
@@ -150,7 +150,7 @@ func (s *Server) registerSkillRoutes(ep endpointApi.HttpEndpoint) {
 		return true
 	}).End())
 
-	ep.DELETE(endpoint.NewRouter().From(base + "/skills/:id").Process(s.authWithPermission("skill", "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.DELETE(endpoint.NewRouter().From(base + "/skills/:id").Process(s.authWithPermission(constants.ResourceSkill, "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		skillSvc, ok := getService[services.SkillService](s, exchange, services.KeySkillService)
 		if !ok {
 			return false
@@ -181,7 +181,7 @@ func (s *Server) registerSkillRoutes(ep endpointApi.HttpEndpoint) {
 		return true
 	}).End())
 
-	ep.POST(endpoint.NewRouter().From(base + "/skills/upload").Process(s.authWithPermission("skill", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/skills/upload").Process(s.authWithPermission(constants.ResourceSkill, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		skillSvc, ok := getService[services.SkillService](s, exchange, services.KeySkillService)
 		if !ok {
 			return false

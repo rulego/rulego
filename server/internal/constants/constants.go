@@ -89,6 +89,7 @@ const (
 	ResourceAudit  = "audit"
 	ResourceConfig = "config"
 	ResourceIot    = "iot"
+	ResourceSkill  = "skill"
 )
 
 // 消息类型

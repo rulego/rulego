@@ -1,7 +1,13 @@
 package skill
 
 import (
+	"archive/zip"
+	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/rulego/rulego/server/config"
 )
 
 func TestValidateSkillName(t *testing.T) {
@@ -154,4 +160,40 @@ func containsSubstr(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+// zip 条目不得借同前缀兄弟目录（<skillRoot>-evil）逃出技能目录
+func TestImportSkillsRejectsSiblingPrefixEscape(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	writeEntry := func(name, content string) {
+		t.Helper()
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeEntry("myskill/SKILL.md", "# My Skill\n\nbody")
+	writeEntry("myskill/sub/ok.txt", "ok")
+	writeEntry("myskill/../myskill-evil/pwn.txt", "pwn")
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	base := t.TempDir()
+	m := &Module{cfg: &config.Config{SkillPath: base}}
+	if _, err := m.ImportSkills("u1", "global", "test.zip", buf.Bytes()); err != nil {
+		t.Fatalf("ImportSkills: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(base, "myskill", "sub", "ok.txt")); err != nil {
+		t.Errorf("normal file inside skill dir should be extracted: %v", err)
+	}
+	evil := filepath.Join(base, "myskill-evil", "pwn.txt")
+	if _, err := os.Stat(evil); err == nil {
+		t.Errorf("zip entry escaped skill directory: %s exists", evil)
+	}
 }

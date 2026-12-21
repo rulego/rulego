@@ -253,6 +253,13 @@ func TestDefaultAuthorizer_Roles(t *testing.T) {
 		{"editor 读全局配置应拒", []string{model.RoleEditor}, constants.ResourceConfig, "read", true},
 		{"editor 写全局配置应拒", []string{model.RoleEditor}, constants.ResourceConfig, "write", true},
 		{"viewer reveal 敏感键应拒", []string{model.RoleViewer}, constants.ResourceConfig, "write", true},
+		// 全局 AI 技能跨租户共享（内置智能体提示词来源），写操作仅 admin；读仍对 editor/viewer 开放
+		{"admin 写技能", []string{model.RoleAdmin}, constants.ResourceSkill, "write", false},
+		{"editor 写技能应拒", []string{model.RoleEditor}, constants.ResourceSkill, "write", true},
+		{"editor 删技能应拒", []string{model.RoleEditor}, constants.ResourceSkill, "delete", true},
+		{"editor 读技能", []string{model.RoleEditor}, constants.ResourceSkill, "read", false},
+		{"viewer 读技能", []string{model.RoleViewer}, constants.ResourceSkill, "read", false},
+		{"viewer 写技能应拒", []string{model.RoleViewer}, constants.ResourceSkill, "write", true},
 
 		// viewer：只读通，写类全拒
 		{"viewer 读 rule", []string{model.RoleViewer}, "rule", "read", false},

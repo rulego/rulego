@@ -185,6 +185,10 @@ func (a *DefaultAuthorizer) Authorize(user *model.UserContext, resource, action 
 	if resource == constants.ResourceConfig {
 		return &PermissionError{Resource: resource, Action: action}
 	}
+	// 全局 AI 技能跨租户共享（内置智能体提示词来源），写操作仅 admin 可碰
+	if resource == constants.ResourceSkill && !readOnlyActions[action] {
+		return &PermissionError{Resource: resource, Action: action}
+	}
 	if readOnlyActions[action] {
 		return nil
 	}

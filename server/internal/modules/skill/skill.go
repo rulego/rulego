@@ -410,7 +410,8 @@ func (m *Module) ImportSkills(username, scope, archiveName string, archive []byt
 				continue
 			}
 			dest := filepath.Join(skillRoot, filepath.FromSlash(relPath))
-			if !strings.HasPrefix(dest, skillRoot) {
+			// filepath.Rel 而非前缀比较：HasPrefix 会放行同前缀的兄弟目录（如 <skillRoot>-evil）
+			if rel, err := filepath.Rel(skillRoot, dest); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 				continue
 			}
 			if err := fs.CreateDirs(filepath.Dir(dest)); err != nil {
