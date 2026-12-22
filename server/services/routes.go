@@ -28,3 +28,9 @@ type RouteContext interface {
 	// AuditDenied 记拒绝事件（同键限采样，防越权探测灌爆审计保留窗口）
 	AuditDenied(exchange *endpoint.Exchange, event model.AuditEvent, sampleKey string)
 }
+
+// LegacyResourceRouteContext 是 RouteContext 的可选扩展：资源名迁移过的模块路由
+// 需要旧资源回退时使用；实现方与内置服务器一致。
+type LegacyResourceRouteContext interface {
+	AuthWithPermissionCompat(resource, action, legacyResource, legacyAction string) func(endpoint.Router, *endpoint.Exchange) bool
+}

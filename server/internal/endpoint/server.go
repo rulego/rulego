@@ -42,6 +42,7 @@ const apiVersion = "v1"
 type Server struct {
 	container       *app.Container
 	config          *config.Config
+	logger          types.Logger
 	systemRulegoCfg types.Config
 	systemNodePool  *node_pool.NodePool
 }
@@ -58,6 +59,7 @@ func NewServer(container *app.Container, cfg *config.Config, logger types.Logger
 	return &Server{
 		container:       container,
 		config:          cfg,
+		logger:          logger,
 		systemRulegoCfg: systemRulegoCfg,
 		systemNodePool:  systemNodePool,
 	}
@@ -212,7 +214,6 @@ func (s *Server) initRestEndpoint(ep endpointApi.HttpEndpoint) (endpointApi.Http
 	s.registerAuditRoutes(ep)
 	s.registerLocaleRoutes(ep)
 	s.registerMarketplaceRoutes(ep)
-	s.registerIoTPointRoutes(ep)
 	s.registerBuiltinRoutes(ep)
 	s.registerMCPRoutes(ep)
 	s.registerOverviewRoutes(ep)

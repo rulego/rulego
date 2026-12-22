@@ -169,9 +169,31 @@ func (s *Server) authProcess() func(endpointApi.Router, *endpointApi.Exchange) b
 // authWithPermission 返回认证+授权中间件。resource/action 为空时仅认证不鉴权；
 // Authenticator/Authorizer 从 Container 取，未注册则用默认实现。
 func (s *Server) authWithPermission(resource, action string) func(endpointApi.Router, *endpointApi.Exchange) bool {
+	return s.authWithPermissionCompat(resource, action, "", "")
+}
+
+// authWithPermissionCompat 用于资源名迁移过的路由。legacyResource 非空时：
+// 授权器实现 ResourceSupportAuthorizer 且声明支持新资源才用新资源，否则按旧资源/旧动作鉴权。
+func (s *Server) authWithPermissionCompat(resource, action, legacyResource, legacyAction string) func(endpointApi.Router, *endpointApi.Exchange) bool {
+	return s.authWithPermissionHooked(resource, action, legacyResource, legacyAction, nil)
+}
+
+// authWithPermissionHooked 同 authWithPermissionCompat，认证授权通过后回调 onAuthorized。
+func (s *Server) authWithPermissionHooked(resource, action, legacyResource, legacyAction string, onAuthorized func(*endpointApi.Exchange, *model.UserContext)) func(endpointApi.Router, *endpointApi.Exchange) bool {
 	return func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		cfg := s.config
 		authorization := extractAuthorization(exchange)
+
+		// authorize 选择生效的资源/动作并判权；旧资源回退只按授权器能力决定，不在被拒后重试
+		authorize := func(userCtx *model.UserContext) (string, string, error) {
+			authorizer := getAuthorizer(s.container)
+			res, act := resource, action
+			if legacyResource != "" && !supportsResource(authorizer, resource) {
+				res, act = legacyResource, legacyAction
+				s.warnLegacyResource(resource, legacyResource)
+			}
+			return res, act, authorizer.Authorize(userCtx, res, act)
+		}
 
 		// 匿名放行（RequireAuth=false）：用默认用户身份，但仍要走 Authorizer，否则
 		// /users 这类敏感接口会被匿名直接调用（建/删用户、purge 数据目录）。默认用户
@@ -179,18 +201,22 @@ func (s *Server) authWithPermission(resource, action string) func(endpointApi.Ro
 		anonymous := func() bool {
 			username := cfg.DefaultUsername
 			exchange.In.GetMsg().Metadata.PutValue(constants.KeyUsername, username)
+			userCtx := &model.UserContext{Username: username, Roles: s.rolesOfUser(username)}
 			if resource != "" && action != "" {
-				userCtx := &model.UserContext{Username: username, Roles: s.rolesOfUser(username)}
-				if err := getAuthorizer(s.container).Authorize(userCtx, resource, action); err != nil {
+				res, act, err := authorize(userCtx)
+				if err != nil {
 					s.auditDenied(exchange, model.AuditEvent{
 						Actor:     username,
 						ActorType: "anonymous",
-						Action:    resource + ":" + action,
-					}, "anon|"+clientIP(exchange)+"|"+resource+":"+action)
+						Action:    res + ":" + act,
+					}, "anon|"+clientIP(exchange)+"|"+res+":"+act)
 					exchange.Out.SetStatusCode(http.StatusForbidden)
 					exchange.Out.SetBody([]byte(`{"error":"forbidden"}`))
 					return false
 				}
+			}
+			if onAuthorized != nil {
+				onAuthorized(exchange, userCtx)
 			}
 			return true
 		}
@@ -217,21 +243,60 @@ func (s *Server) authWithPermission(resource, action string) func(endpointApi.Ro
 
 		// 鉴权（resource 为空则跳过）
 		if resource != "" && action != "" {
-			authorizer := getAuthorizer(s.container)
-			if err := authorizer.Authorize(userCtx, resource, action); err != nil {
+			res, act, err := authorize(userCtx)
+			if err != nil {
 				s.auditDenied(exchange, model.AuditEvent{
 					Actor:     userCtx.Username,
 					ActorType: "user",
-					Action:    resource + ":" + action,
-				}, userCtx.Username+"|"+clientIP(exchange)+"|"+resource+":"+action)
+					Action:    res + ":" + act,
+				}, userCtx.Username+"|"+clientIP(exchange)+"|"+res+":"+act)
 				exchange.Out.SetStatusCode(http.StatusForbidden)
 				exchange.Out.SetBody([]byte(`{"error":"forbidden"}`))
 				return false
 			}
 		}
+		if onAuthorized != nil {
+			onAuthorized(exchange, userCtx)
+		}
 		return true
 	}
 }
+
+// ruleOperateMetaKey 记录当前请求是否具备 rule:operate 权限，供 /base 新建链决定能否自动部署
+const ruleOperateMetaKey = "_rgRuleOperate"
+
+// authWithRuleWrite 认证并授权 rule:write，同时探测 rule:operate 写入 metadata
+func (s *Server) authWithRuleWrite() func(endpointApi.Router, *endpointApi.Exchange) bool {
+	return s.authWithPermissionHooked(services.ResourceRule, "write", "", "", func(exchange *endpointApi.Exchange, userCtx *model.UserContext) {
+		canOperate := false
+		if userCtx != nil {
+			canOperate = getAuthorizer(s.container).Authorize(userCtx, services.ResourceRule, "operate") == nil
+		}
+		if canOperate {
+			exchange.In.GetMsg().Metadata.PutValue(ruleOperateMetaKey, "1")
+		} else {
+			exchange.In.GetMsg().Metadata.PutValue(ruleOperateMetaKey, "0")
+		}
+	})
+}
+
+func supportsResource(authorizer services.Authorizer, resource string) bool {
+	if a, ok := authorizer.(services.ResourceSupportAuthorizer); ok {
+		return a.SupportsResource(resource)
+	}
+	return false
+}
+
+func (s *Server) warnLegacyResource(resource, legacy string) {
+	if _, loaded := legacyResourceWarned.LoadOrStore(resource, struct{}{}); loaded {
+		return
+	}
+	if s.logger != nil {
+		s.logger.Warnf("authorizer does not declare support for resource %q; falling back to legacy resource %q", resource, legacy)
+	}
+}
+
+var legacyResourceWarned sync.Map
 
 // clientIP 从 exchange 提取客户端 IP：优先代理头，回退底层连接的 RemoteAddr。
 // In.From() 是请求 URL 而非远端地址，不能作 IP 兜底。

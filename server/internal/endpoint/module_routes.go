@@ -52,6 +52,10 @@ func (c moduleRouteContext) AuthWithPermission(resource, action string) func(end
 	return c.s.authWithPermission(resource, action)
 }
 
+func (c moduleRouteContext) AuthWithPermissionCompat(resource, action, legacyResource, legacyAction string) func(endpoint.Router, *endpoint.Exchange) bool {
+	return c.s.authWithPermissionCompat(resource, action, legacyResource, legacyAction)
+}
+
 func (c moduleRouteContext) AuditRecord(exchange *endpoint.Exchange, event model.AuditEvent) {
 	c.s.auditRecord(exchange, event)
 }

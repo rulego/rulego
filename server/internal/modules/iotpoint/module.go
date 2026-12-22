@@ -1,19 +1,26 @@
 // Package iotpoint 提供 IoT 采集点位模板的管理（CRUD + 内置模板）。
-// 模板格式与协议无关：points 为统一的 iot_points.Point 结构（以 map 存储），
-// 本模块不 import rulego-components-iot，因此在未开启 with_iot build tag 时也能编译。
+// 模板按用户名命名空间存储；内置模板内嵌在代码中默认只读，修改后写入用户覆盖文件。
+// 本模块不 import rulego-components-iot，未开启 with_iot build tag 也能编译。
 package iotpoint
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
+	"github.com/rulego/rulego/api/types"
+	endpointApi "github.com/rulego/rulego/api/types/endpoint"
+	"github.com/rulego/rulego/endpoint"
 	"github.com/rulego/rulego/server/app"
 	"github.com/rulego/rulego/server/config"
+	"github.com/rulego/rulego/server/internal/constants"
+	"github.com/rulego/rulego/server/model"
 	"github.com/rulego/rulego/server/services"
 )
 
@@ -36,10 +43,9 @@ type PointTemplate struct {
 	Points      []map[string]interface{} `json:"points"`
 }
 
-// Module iotpoint 业务模块，负责点位模板的增删改查与内置模板初始化。
+// Module iotpoint 点位模板管理模块
 type Module struct {
 	cfg *config.Config
-	dir string
 	mu  sync.RWMutex
 }
 
@@ -51,64 +57,114 @@ func (m *Module) Priority() int { return Priority }
 
 func (m *Module) Init(ctx *app.ModuleContext) error {
 	m.cfg = ctx.Config
-	m.dir = filepath.Join(ctx.Config.DataDir, "iot", "point-templates")
-	if err := os.MkdirAll(m.dir, 0o755); err != nil {
-		return err
-	}
-	// 初始化内置模板（仅当对应文件不存在时写入，不覆盖用户修改）
-	for _, tpl := range builtinTemplates() {
-		if _, err := m.read(tpl.Id); err != nil {
-			_ = m.write(tpl)
-		}
-	}
+	m.migrateLegacyTemplates(ctx.Logger)
 	return ctx.Container.Register(services.KeyIoTPointService, m)
 }
 
 func (m *Module) Start(_ context.Context) error { return nil }
 func (m *Module) Stop(_ context.Context) error  { return nil }
 
-// List 列出模板，可按协议/分类筛选。
-func (m *Module) List(protocol, category string) []PointTemplate {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]PointTemplate, 0)
-	entries, _ := os.ReadDir(m.dir)
+// migrateLegacyTemplates 把旧版全局目录中的自定义模板迁到默认用户名空间
+func (m *Module) migrateLegacyTemplates(logger types.Logger) {
+	if m.cfg == nil || !validUsername(m.cfg.DefaultUsername) {
+		return
+	}
+	legacyDir := filepath.Join(m.cfg.DataDir, "iot", "point-templates")
+	entries, err := os.ReadDir(legacyDir)
+	if err != nil {
+		return
+	}
+	builtins := builtinTemplatesMap()
+	migrated := 0
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(m.dir, e.Name()))
+		b, err := os.ReadFile(filepath.Join(legacyDir, e.Name()))
 		if err != nil {
 			continue
 		}
 		var tpl PointTemplate
-		if err := json.Unmarshal(b, &tpl); err != nil {
+		if json.Unmarshal(b, &tpl) != nil || !validId(tpl.Id) || tpl.BuiltIn {
 			continue
 		}
+		if _, ok := builtins[tpl.Id]; ok {
+			continue
+		}
+		if _, err := os.Stat(m.filePath(m.cfg.DefaultUsername, tpl.Id)); err == nil {
+			continue
+		}
+		if err := m.write(m.cfg.DefaultUsername, tpl); err != nil {
+			continue
+		}
+		migrated++
+	}
+	if migrated > 0 && logger != nil {
+		logger.Infof("migrated %d legacy point templates to user %q", migrated, m.cfg.DefaultUsername)
+	}
+}
+
+// List 列出模板，可按协议/分类筛选。
+func (m *Module) List(username, protocol, category string) ([]PointTemplate, error) {
+	if !validUsername(username) {
+		return nil, errors.New("invalid username")
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := builtinTemplatesMap()
+	dir := m.userDir(username)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		tpl, err := readTemplateFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		if tpl.Id == "" {
+			tpl.Id = strings.TrimSuffix(e.Name(), ".json")
+		}
+		if _, ok := out[tpl.Id]; ok {
+			tpl.BuiltIn = true
+		}
+		out[tpl.Id] = tpl
+	}
+	list := make([]PointTemplate, 0, len(out))
+	for _, tpl := range out {
 		if protocol != "" && tpl.Protocol != protocol {
 			continue
 		}
 		if category != "" && tpl.Category != category {
 			continue
 		}
-		out = append(out, tpl)
+		list = append(list, tpl)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Id < out[j].Id })
-	return out
+	sort.Slice(list, func(i, j int) bool { return list[i].Id < list[j].Id })
+	return list, nil
 }
 
 // Get 获取单个模板。
-func (m *Module) Get(id string) (PointTemplate, error) {
+func (m *Module) Get(username, id string) (PointTemplate, error) {
+	if !validUsername(username) {
+		return PointTemplate{}, errors.New("invalid username")
+	}
 	if !validId(id) {
 		return PointTemplate{}, errors.New("invalid template id")
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.read(id)
+	return m.getLocked(username, id)
 }
 
 // Create 创建模板（id/name 必填，已存在则报错）。
-func (m *Module) Create(tpl PointTemplate) error {
+func (m *Module) Create(username string, tpl PointTemplate) error {
+	if !validUsername(username) {
+		return errors.New("invalid username")
+	}
 	if !validId(tpl.Id) {
 		return errors.New("invalid template id")
 	}
@@ -117,49 +173,79 @@ func (m *Module) Create(tpl PointTemplate) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, err := m.read(tpl.Id); err == nil {
+	if _, err := m.getLocked(username, tpl.Id); err == nil {
 		return errors.New("template already exists: " + tpl.Id)
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	tpl.BuiltIn = false
-	return m.write(tpl)
+	return m.write(username, tpl)
 }
 
 // Update 更新模板（保持原有 builtIn 标记）。
-func (m *Module) Update(id string, tpl PointTemplate) error {
+func (m *Module) Update(username, id string, tpl PointTemplate) error {
+	if !validUsername(username) {
+		return errors.New("invalid username")
+	}
 	if !validId(id) {
 		return errors.New("invalid template id")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	old, err := m.read(id)
+	old, err := m.getLocked(username, id)
 	if err != nil {
 		return err
 	}
 	tpl.Id = id
 	tpl.BuiltIn = old.BuiltIn
-	return m.write(tpl)
+	return m.write(username, tpl)
 }
 
 // Delete 删除模板（内置模板不可删）。
-func (m *Module) Delete(id string) error {
+func (m *Module) Delete(username, id string) error {
+	if !validUsername(username) {
+		return errors.New("invalid username")
+	}
 	if !validId(id) {
 		return errors.New("invalid template id")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	tpl, err := m.read(id)
+	tpl, err := m.getLocked(username, id)
 	if err != nil {
 		return err
 	}
 	if tpl.BuiltIn {
 		return errors.New("builtin template cannot be deleted")
 	}
-	return os.Remove(m.filePath(id))
+	if err := os.Remove(m.filePath(username, id)); err != nil {
+		if os.IsNotExist(err) {
+			return os.ErrNotExist
+		}
+		return err
+	}
+	return nil
 }
 
-// read 读取模板文件（调用方需持锁）。
-func (m *Module) read(id string) (PointTemplate, error) {
-	b, err := os.ReadFile(m.filePath(id))
+func (m *Module) getLocked(username, id string) (PointTemplate, error) {
+	tpl, err := readTemplateFile(m.filePath(username, id))
+	if err == nil {
+		if _, ok := builtinTemplatesMap()[id]; ok {
+			tpl.BuiltIn = true
+		}
+		return tpl, nil
+	}
+	if !os.IsNotExist(err) {
+		return PointTemplate{}, err
+	}
+	if tpl, ok := builtinTemplatesMap()[id]; ok {
+		return tpl, nil
+	}
+	return PointTemplate{}, os.ErrNotExist
+}
+
+func readTemplateFile(path string) (PointTemplate, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return PointTemplate{}, err
 	}
@@ -170,17 +256,36 @@ func (m *Module) read(id string) (PointTemplate, error) {
 	return tpl, nil
 }
 
-// write 写入模板文件（调用方需持锁，或在 Init 单线程阶段调用）。
-func (m *Module) write(tpl PointTemplate) error {
+func (m *Module) write(username string, tpl PointTemplate) error {
+	if err := os.MkdirAll(m.userDir(username), 0o755); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(tpl, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(m.filePath(tpl.Id), b, 0o644)
+	return os.WriteFile(m.filePath(username, tpl.Id), b, 0o644)
 }
 
-func (m *Module) filePath(id string) string {
-	return filepath.Join(m.dir, id+".json")
+func (m *Module) userDir(username string) string {
+	return filepath.Join(m.cfg.DataDir, constants.DirWorkflows, username, "iot", "point-templates")
+}
+
+func (m *Module) filePath(username, id string) string {
+	return filepath.Join(m.userDir(username), id+".json")
+}
+
+func builtinTemplatesMap() map[string]PointTemplate {
+	templates := builtinTemplates()
+	out := make(map[string]PointTemplate, len(templates))
+	for _, tpl := range templates {
+		out[tpl.Id] = tpl
+	}
+	return out
+}
+
+func validUsername(username string) bool {
+	return username != "." && constants.IsSafeId(username)
 }
 
 // validId 校验模板 id（防路径遍历），仅允许字母数字 - _ .
@@ -196,6 +301,159 @@ func validId(id string) bool {
 		}
 	}
 	return true
+}
+
+// RegisterRoutes 注册点位模板路由，实现 services.RouteContributor
+func (m *Module) RegisterRoutes(ctx services.RouteContext) {
+	base := ctx.ApiBasePath()
+	ep := ctx.Endpoint()
+	auth := func(action, legacyAction string) func(endpointApi.Router, *endpointApi.Exchange) bool {
+		if c, ok := ctx.(services.LegacyResourceRouteContext); ok {
+			return c.AuthWithPermissionCompat(services.ResourceIot, action, services.ResourceConfig, legacyAction)
+		}
+		return ctx.AuthWithPermission(services.ResourceIot, action)
+	}
+	auditError := func(exchange *endpointApi.Exchange, action, target string, err error) {
+		ctx.AuditRecord(exchange, model.AuditEvent{
+			Actor:  msgValue(exchange, constants.KeyUsername),
+			Action: action,
+			Target: target,
+			Result: model.AuditResultError,
+			Detail: err.Error(),
+		})
+	}
+
+	ep.GET(endpoint.NewRouter().From(base + "/iot/point-templates").Process(auth("read", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		list, err := m.List(msgValue(exchange, constants.KeyUsername),
+			strings.TrimSpace(msgValue(exchange, "protocol")),
+			strings.TrimSpace(msgValue(exchange, "category")))
+		if err != nil {
+			writeInternalError(exchange)
+			return false
+		}
+		writeJSON(exchange, list)
+		return true
+	}).End())
+
+	ep.GET(endpoint.NewRouter().From(base + "/iot/point-templates/:id").Process(auth("read", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		id := strings.TrimSpace(msgValue(exchange, constants.KeyId))
+		tpl, err := m.Get(msgValue(exchange, constants.KeyUsername), id)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeNotFound(exchange)
+				return false
+			}
+			writeBadRequest(exchange, err)
+			return false
+		}
+		writeJSON(exchange, tpl)
+		return true
+	}).End())
+
+	ep.POST(endpoint.NewRouter().From(base + "/iot/point-templates").Process(auth("write", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		var tpl PointTemplate
+		if err := json.Unmarshal(exchange.In.Body(), &tpl); err != nil {
+			writeBadRequest(exchange, err)
+			return false
+		}
+		username := msgValue(exchange, constants.KeyUsername)
+		if err := m.Create(username, tpl); err != nil {
+			auditError(exchange, "iot:write", "iot:"+tpl.Id, err)
+			writeBadRequest(exchange, err)
+			return false
+		}
+		ctx.AuditRecord(exchange, model.AuditEvent{
+			Actor:  username,
+			Action: "iot:write",
+			Target: "iot:" + tpl.Id,
+			Result: model.AuditResultOK,
+		})
+		writeJSON(exchange, tpl)
+		return true
+	}).End())
+
+	ep.PUT(endpoint.NewRouter().From(base + "/iot/point-templates/:id").Process(auth("write", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		id := strings.TrimSpace(msgValue(exchange, constants.KeyId))
+		var tpl PointTemplate
+		if err := json.Unmarshal(exchange.In.Body(), &tpl); err != nil {
+			writeBadRequest(exchange, err)
+			return false
+		}
+		username := msgValue(exchange, constants.KeyUsername)
+		if err := m.Update(username, id, tpl); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeNotFound(exchange)
+				return false
+			}
+			auditError(exchange, "iot:write", "iot:"+id, err)
+			writeBadRequest(exchange, err)
+			return false
+		}
+		tpl.Id = id
+		ctx.AuditRecord(exchange, model.AuditEvent{
+			Actor:  username,
+			Action: "iot:write",
+			Target: "iot:" + id,
+			Result: model.AuditResultOK,
+		})
+		writeJSON(exchange, tpl)
+		return true
+	}).End())
+
+	ep.DELETE(endpoint.NewRouter().From(base + "/iot/point-templates/:id").Process(auth("delete", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		id := strings.TrimSpace(msgValue(exchange, constants.KeyId))
+		username := msgValue(exchange, constants.KeyUsername)
+		if err := m.Delete(username, id); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeNotFound(exchange)
+				return false
+			}
+			auditError(exchange, "iot:delete", "iot:"+id, err)
+			writeBadRequest(exchange, err)
+			return false
+		}
+		ctx.AuditRecord(exchange, model.AuditEvent{
+			Actor:  username,
+			Action: "iot:delete",
+			Target: "iot:" + id,
+			Result: model.AuditResultOK,
+		})
+		writeNoContent(exchange)
+		return true
+	}).End())
+}
+
+func msgValue(exchange *endpointApi.Exchange, key string) string {
+	return exchange.In.GetMsg().Metadata.GetValue(key)
+}
+
+func writeJSON(exchange *endpointApi.Exchange, v interface{}) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		writeInternalError(exchange)
+		return
+	}
+	exchange.Out.SetBody(b)
+}
+
+func writeBadRequest(exchange *endpointApi.Exchange, err error) {
+	exchange.Out.SetStatusCode(http.StatusBadRequest)
+	body, _ := json.Marshal(map[string]string{"error": err.Error()})
+	exchange.Out.SetBody(body)
+}
+
+func writeNotFound(exchange *endpointApi.Exchange) {
+	exchange.Out.SetStatusCode(http.StatusNotFound)
+	exchange.Out.SetBody([]byte(`{"error":"template not found"}`))
+}
+
+func writeInternalError(exchange *endpointApi.Exchange) {
+	exchange.Out.SetStatusCode(http.StatusInternalServerError)
+	exchange.Out.SetBody([]byte(`{"error":"internal server error"}`))
+}
+
+func writeNoContent(exchange *endpointApi.Exchange) {
+	exchange.Out.SetStatusCode(http.StatusNoContent)
 }
 
 // builtinTemplates 内置点位模板（常见设备，不可删除，可被用户复制后修改）。

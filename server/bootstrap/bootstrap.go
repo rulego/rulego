@@ -15,7 +15,12 @@ import (
 	"github.com/rulego/rulego/server/services"
 )
 
-// DefaultModules 返回默认业务模块列表。
+// CoreModules 返回管理面核心模块列表，不含 IoTPoint 等业务模块。
+func CoreModules() []app.Module {
+	return Modules(User, Rule, Node, RunLog, Audit, Locale, Skill, System, Marketplace, MCP)
+}
+
+// DefaultModules 返回默认模块列表（核心模块 + IoTPoint）。
 // 可与 app.WithModuleOverride 配合使用，替换特定模块。
 func DefaultModules() []app.Module {
 	return Modules(User, Rule, Node, RunLog, Audit, Locale, Skill, System, Marketplace, MCP, IoTPoint)

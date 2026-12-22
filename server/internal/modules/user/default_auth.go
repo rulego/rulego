@@ -158,6 +158,11 @@ func NewDefaultAuthorizer() *DefaultAuthorizer {
 	return &DefaultAuthorizer{}
 }
 
+// SupportsResource 默认授权器认识全部资源，按角色规则判权
+func (a *DefaultAuthorizer) SupportsResource(string) bool {
+	return true
+}
+
 // 只读动作白名单：这些动作 viewer 也放行
 var readOnlyActions = map[string]bool{
 	"read": true,
