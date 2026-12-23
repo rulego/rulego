@@ -19,7 +19,7 @@ func (s *Server) registerLogRoutes(ep endpointApi.HttpEndpoint) {
 	base := s.apiBasePath()
 
 	// GET /logs/runs - 获取运行日志
-	ep.GET(endpoint.NewRouter().From(base + "/logs/runs").Process(s.authWithPermission("log", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/logs/runs").Process(s.authWithPermission(constants.ResourceLog, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		runLogSvc, ok := getService[services.RunLogService](s, exchange, services.KeyRunLogService)
 		if !ok {
 			return false
@@ -67,7 +67,7 @@ func (s *Server) registerLogRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// DELETE /logs/runs - 删除运行日志
-	ep.DELETE(endpoint.NewRouter().From(base + "/logs/runs").Process(s.authWithPermission("log", "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.DELETE(endpoint.NewRouter().From(base + "/logs/runs").Process(s.authWithPermission(constants.ResourceLog, "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		runLogSvc, ok := getService[services.RunLogService](s, exchange, services.KeyRunLogService)
 		if !ok {
 			return false
@@ -112,7 +112,7 @@ func (s *Server) registerLogRoutes(ep endpointApi.HttpEndpoint) {
 	// GET /logs/debug - 获取节点调试日志（从内存存储读取）
 	// scope=all：聚合基础链桶 + 全部实例桶（base@键），响应带 sources 来源清单；
 	// 缺省只查指定链桶（旧行为）。source/instanceKey 可按来源过滤（配合 scope=all）
-	ep.GET(endpoint.NewRouter().From(base + "/logs/debug").Process(s.authWithPermission("log", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/logs/debug").Process(s.authWithPermission(constants.ResourceLog, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		msg := exchange.In.GetMsg()
 		chainId := msg.Metadata.GetValue(constants.KeyChainId)
 		if chainId != "" && !validateId(chainId) {

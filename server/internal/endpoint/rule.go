@@ -47,7 +47,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	//
 	// 当前实现一次性拉全量再去重（size=categoriesPageSize），是当前规模下的权衡；
 	// 链数上千应改为 store 层做 distinct 查询，避免每次请求全量反序列化。
-	ep.GET(endpoint.NewRouter().From(base + "/category/rule").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/category/rule").Process(s.authWithPermission(constants.ResourceRule, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		username := metadataUsername(exchange)
 		catalog, ok := getService[services.ChainCatalog](s, exchange, services.KeyRuleCatalog)
 		if !ok {
@@ -73,7 +73,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// GET /rules - 获取规则链列表
-	ep.GET(endpoint.NewRouter().From(base + "/rules").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/rules").Process(s.authWithPermission(constants.ResourceRule, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		msg := exchange.In.GetMsg()
 		username := metadataUsername(exchange)
 		keywords := strings.TrimSpace(msg.Metadata.GetValue(constants.KeyKeywords))
@@ -105,7 +105,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// GET /rules/:id - 获取规则链 DSL
-	ep.GET(endpoint.NewRouter().From(base + "/rules/:id").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/rules/:id").Process(s.authWithPermission(constants.ResourceRule, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		id := metadataValue(exchange, constants.KeyId)
 		if !validateId(id) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -126,7 +126,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 
 	// POST /rules/:id - 保存规则链
 	// 缺省为保存草稿（仅滚动留草稿自动快照）；?versionMark=1 记为手动版本
-	ep.POST(endpoint.NewRouter().From(base + "/rules/:id").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id").Process(s.authWithPermission(constants.ResourceRule, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		id := metadataValue(exchange, constants.KeyId)
 		if !validateId(id) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -152,8 +152,8 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 		var saveErr error
 		if metadataValue(exchange, "versionMark") == "1" {
 			op = "save-version"
-			// 版本功能关闭时 RuleVersionService 未注册，退回普通保存（保存主流程不受影响）
-			if verSvc, ok := getService[services.RuleVersionService](s, exchange, services.KeyRuleVersionService); ok {
+			// 版本功能关闭或宿主未提供版本存储时退回普通保存；直接查容器，避免探测失败写 500
+			if verSvc, err := app.GetAs[services.RuleVersionService](s.container, services.KeyRuleVersionService); err == nil {
 				saveErr = verSvc.SaveVersion(username, id, body)
 			} else {
 				saveErr = admin.SaveAndLoad(username, id, body)
@@ -179,7 +179,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// DELETE /rules/:id - 删除规则链
-	ep.DELETE(endpoint.NewRouter().From(base + "/rules/:id").Process(s.authWithPermission("rule", "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.DELETE(endpoint.NewRouter().From(base + "/rules/:id").Process(s.authWithPermission(constants.ResourceRule, "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		id := metadataValue(exchange, constants.KeyId)
 		if !validateId(id) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -205,7 +205,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// POST /rules/:id/operate/:type - 部署/下线规则链
-	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/operate/:type").Process(s.authWithPermission("rule", "operate")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/operate/:type").Process(s.authWithPermission(constants.ResourceRule, "operate")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		chainId := metadataValue(exchange, constants.KeyId)
 		if !validateId(chainId) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -246,10 +246,10 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 		return true
 	}).End())
 
-	// 历史版本三端点：rule_version_disable=true 时不注册（404）
-	if !(s.config != nil && s.config.RuleVersionDisable) {
+	// 历史版本三端点：版本功能关闭或未注册版本服务时不注册（404）
+	if _, err := app.GetAs[services.RuleVersionService](s.container, services.KeyRuleVersionService); err == nil {
 		// GET /rules/:id/versions - 版本列表（元数据，不含 DSL）
-		ep.GET(endpoint.NewRouter().From(base + "/rules/:id/versions").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		ep.GET(endpoint.NewRouter().From(base + "/rules/:id/versions").Process(s.authWithPermission(constants.ResourceRule, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 			chainId := metadataValue(exchange, constants.KeyId)
 			if !validateId(chainId) {
 				writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -272,7 +272,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 		}).End())
 
 		// GET /rules/:id/versions/:versionId - 单个版本详情（含 DSL）
-		ep.GET(endpoint.NewRouter().From(base + "/rules/:id/versions/:versionId").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		ep.GET(endpoint.NewRouter().From(base + "/rules/:id/versions/:versionId").Process(s.authWithPermission(constants.ResourceRule, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 			chainId := metadataValue(exchange, constants.KeyId)
 			if !validateId(chainId) {
 				writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -293,7 +293,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 
 		// POST /rules/:id/versions/:versionId/rollback - 回滚到指定版本
 		// 以该版 DSL 重新走保存（保存即部署），并产生一个 source=rollback 的新快照
-		ep.POST(endpoint.NewRouter().From(base + "/rules/:id/versions/:versionId/rollback").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+		ep.POST(endpoint.NewRouter().From(base + "/rules/:id/versions/:versionId/rollback").Process(s.authWithPermission(constants.ResourceRule, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 			chainId := metadataValue(exchange, constants.KeyId)
 			if !validateId(chainId) {
 				writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -326,13 +326,13 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	// 运行日志由引擎层全局 OnRuleChainCompleted 回调统一记录（见 engine/manager.go），此处无需 per-call 选项。
 	ep.POST(endpoint.NewRouter(endpointApi.RouterOptions.WithRuleGoFunc(s.getRuleGoFunc)).
 		From(base + "/rules/:id/notify/:msgType").
-		Process(s.authWithPermission("rule", "execute")).
+		Process(s.authWithPermission(constants.ResourceRule, "execute")).
 		Transform(s.transformRuleMsg).Process(s.resolveStartNode).
 		To("chain:${id}${_targetNodePath}").
 		End())
 
 	// GET /rules/:id/latest - 获取最近修改的规则链
-	ep.GET(endpoint.NewRouter().From(base + "/rules/:id/latest").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/rules/:id/latest").Process(s.authWithPermission(constants.ResourceRule, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		catalog, ok := getService[services.ChainCatalog](s, exchange, services.KeyRuleCatalog)
 		if !ok {
 			return false
@@ -351,7 +351,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// GET /rules/:id/status - aggregate rule-chain connection status (nodes + endpoint)
-	ep.GET(endpoint.NewRouter().From(base + "/rules/:id/status").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/rules/:id/status").Process(s.authWithPermission(constants.ResourceRule, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		chainId := metadataValue(exchange, constants.KeyId)
 		if !validateId(chainId) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -387,7 +387,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// POST /rules/:id/base - 保存规则链基础信息
-	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/base").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/base").Process(s.authWithRuleWrite()).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		id := metadataValue(exchange, constants.KeyId)
 		if !validateId(id) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -401,6 +401,10 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 		if err := json.Unmarshal(exchange.In.Body(), &baseInfo); err != nil {
 			writeBadRequest(exchange, err)
 			return false
+		}
+		// 新建链缺省 disabled=false 时按旧语义建即部署；无 rule:operate 权限时只落库不上线
+		if metadataValue(exchange, ruleOperateMetaKey) != "1" {
+			baseInfo.Disabled = true
 		}
 		if err := admin.SaveBaseInfo(metadataUsername(exchange), metadataValue(exchange, constants.KeyId), baseInfo); err != nil {
 			s.auditWriteError(exchange, "rule:write", "base", "rule:"+metadataValue(exchange, constants.KeyId), err)
@@ -418,7 +422,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// POST /rules/:id/config/:varType - 保存规则链配置
-	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/config/:varType").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/config/:varType").Process(s.authWithPermission(constants.ResourceRule, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		id := metadataValue(exchange, constants.KeyId)
 		if !validateId(id) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -451,7 +455,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	// POST /rules/:id/execute/:msgType - 同步执行规则链，等待结果返回
 	ep.POST(endpoint.NewRouter(endpointApi.RouterOptions.WithRuleGoFunc(s.getRuleGoFunc)).
 		From(base + "/rules/:id/execute/:msgType").
-		Process(s.authWithPermission("rule", "execute")).
+		Process(s.authWithPermission(constants.ResourceRule, "execute")).
 		Transform(s.transformRuleMsg).Process(s.resolveStartNode).
 		Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 			exchange.Out.Headers().Set("Content-Type", "application/json")
@@ -474,7 +478,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	// page≥1；size>0 分页（上限 model.MaxInstancePageSize），缺省或非法不分页返回全部；
 	// keywords 对键/名不区分大小写包含匹配。响应附 total（过滤后）与全量口径的
 	// runningTotal/stoppedTotal
-	ep.GET(endpoint.NewRouter().From(base + "/rules/:id/instances").Process(s.authWithPermission("rule", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/rules/:id/instances").Process(s.authWithPermission(constants.ResourceRule, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		chainId := metadataValue(exchange, constants.KeyId)
 		if !validateId(chainId) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -510,7 +514,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// POST /rules/:id/instances - 新增实例
-	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/instances").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/instances").Process(s.authWithPermission(constants.ResourceRule, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		chainId := metadataValue(exchange, constants.KeyId)
 		if !validateId(chainId) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -541,7 +545,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// PUT /rules/:id/instances/:key - 更新实例（名称/参数/启停）
-	ep.PUT(endpoint.NewRouter().From(base + "/rules/:id/instances/:key").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.PUT(endpoint.NewRouter().From(base + "/rules/:id/instances/:key").Process(s.authWithPermission(constants.ResourceRule, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		chainId, key := metadataValue(exchange, constants.KeyId), metadataValue(exchange, "key")
 		if !validateId(chainId) || !model.IsValidInstanceKey(key) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id or instance key"))
@@ -572,7 +576,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// DELETE /rules/:id/instances/:key - 删除实例
-	ep.DELETE(endpoint.NewRouter().From(base + "/rules/:id/instances/:key").Process(s.authWithPermission("rule", "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.DELETE(endpoint.NewRouter().From(base + "/rules/:id/instances/:key").Process(s.authWithPermission(constants.ResourceRule, "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		chainId, key := metadataValue(exchange, constants.KeyId), metadataValue(exchange, "key")
 		if !validateId(chainId) || !model.IsValidInstanceKey(key) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id or instance key"))
@@ -600,7 +604,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 
 	// POST /rules/:id/instances/:key/operate/:type - 启停单个实例（start/stop）。
 	// 拿实例运行 id 调 /rules/:id/operate/:type 效果相同
-	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/instances/:key/operate/:type").Process(s.authWithPermission("rule", "operate")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/instances/:key/operate/:type").Process(s.authWithPermission(constants.ResourceRule, "operate")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		chainId, key := metadataValue(exchange, constants.KeyId), metadataValue(exchange, "key")
 		opType := metadataValue(exchange, constants.KeyType)
 		if !validateId(chainId) || !model.IsValidInstanceKey(key) {
@@ -630,7 +634,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	// 不进引擎池不落库。body=消息体（同 execute）；变量放查询参数 vars（JSON 对象，
 	// 同名键覆盖链默认值）；_fromNodeId/_onlyNodeId 与 execute 同义
 	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/try/:msgType").
-		Process(s.authWithPermission("rule", "execute")).
+		Process(s.authWithPermission(constants.ResourceRule, "execute")).
 		Process(s.transformRuleMsg).Process(s.resolveStartNode).
 		Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 			chainId := metadataValue(exchange, constants.KeyId)
@@ -665,7 +669,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 
 	// POST /rules/:id/instances-batch - 批量新增实例，body={"items":[实例...]}，
 	// 整批生效或整批拒绝。路径不放在 /instances/ 下：那一层已有 :key 参数路由
-	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/instances-batch").Process(s.authWithPermission("rule", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/rules/:id/instances-batch").Process(s.authWithPermission(constants.ResourceRule, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		chainId := metadataValue(exchange, constants.KeyId)
 		if !validateId(chainId) {
 			writeBadRequest(exchange, fmt.Errorf("invalid rule chain id"))
@@ -704,9 +708,9 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	// rest endpoint 忽略该标记（net/http 原生支持 handler 内 Flush）。
 	ep.POST(endpoint.NewRouter().From(base+"/rules/:id/v1/chat/completions", types.Configuration{
 		endpointApi.ConfigKeyStreaming: true,
-	}).Process(s.authWithPermission("rule", "execute")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	}).Process(s.authWithPermission(constants.ResourceRule, "execute")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		// 直通端点逐次消耗上游 LLM 配额，按用户限流兜底（阈值见 config 的 chat_max_requests）
-		if !chatLimiter.check(metadataUsername(exchange)) {
+		if !chatLimiter.check(chatLimiterKeyOf(exchange)) {
 			exchange.Out.SetStatusCode(http.StatusTooManyRequests)
 			exchange.Out.SetBody([]byte(`{"error":"too many chat requests, please try again later"}`))
 			return false

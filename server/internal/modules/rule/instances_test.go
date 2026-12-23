@@ -53,6 +53,30 @@ func saveChain(t *testing.T, m *Module, chainId, dsl string) {
 	}
 }
 
+// saveLegacyChain 直接写存储并部署，模拟历史上含 @ 的链 id
+func saveLegacyChain(t *testing.T, m *Module, chainId, dsl string) {
+	t.Helper()
+	ue, err := m.getUserEngine("admin")
+	if err != nil {
+		t.Fatalf("getUserEngine: %v", err)
+	}
+	var rc types.RuleChain
+	if err := json.Unmarshal([]byte(dsl), &rc); err != nil {
+		t.Fatalf("unmarshal legacy chain: %v", err)
+	}
+	rc.RuleChain.ID = chainId
+	b, err := json.Marshal(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ue.RuleStore().Save("admin", chainId, b); err != nil {
+		t.Fatalf("save legacy chain %s: %v", chainId, err)
+	}
+	if err := m.Deploy("admin", chainId); err != nil {
+		t.Fatalf("deploy legacy chain %s: %v", chainId, err)
+	}
+}
+
 func startModule(t *testing.T) *Module {
 	t.Helper()
 	m, _ := setupRuleModule(t)
@@ -269,8 +293,8 @@ func TestInstanceStaleEnginesStopped(t *testing.T) {
 	assertInPool(t, m, "tpl@1-10", true)
 	assertInPool(t, m, "tpl@11-20", false)
 
-	// 同一条链里另有一条 id 以 链id@ 开头的普通链，不能被误停
-	saveChain(t, m, "tpl@plain", varsTestChainDsl)
+	// 同一条链里另有一条 id 以 链id@ 开头的历史普通链，不能被误停
+	saveLegacyChain(t, m, "tpl@plain", varsTestChainDsl)
 	if err := m.Undeploy("admin", chainId); err != nil {
 		t.Fatalf("Undeploy: %v", err)
 	}
@@ -476,7 +500,7 @@ func TestCreateInstances(t *testing.T) {
 	assertInPool(t, m, "tpl@21-30", false)
 
 	// 实例运行 id 与已有链同名：引擎池是同一个命名空间
-	saveChain(t, m, "tpl@41-50", varsTestChainDsl)
+	saveLegacyChain(t, m, "tpl@41-50", varsTestChainDsl)
 	if err := m.CreateInstances("admin", chainId, []model.ChainInstance{{Key: "41-50"}}); err == nil {
 		t.Error("instance id conflicting with an existing chain should be rejected")
 	}

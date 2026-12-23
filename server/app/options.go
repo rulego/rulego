@@ -75,6 +75,12 @@ type Options struct {
 	// AutoMkdir controls whether Init auto-creates data directories (default true).
 	// Disable with WithoutAutoMkdir() in embedded mode.
 	AutoMkdir bool
+
+	// SkipAutoSecrets 跳过自动生成/持久化默认密钥（需同时注入自定义 Authenticator）
+	SkipAutoSecrets bool
+
+	// ChatLimiterKey 自定义聊天直通限流键；nil 时按 UserContext.Username 限流
+	ChatLimiterKey services.ChatLimiterKeyFunc
 }
 
 // DefaultOptions 返回默认配置选项
@@ -209,6 +215,14 @@ func WithoutAutoMkdir() Option {
 	}
 }
 
+// WithoutAutoSecrets 跳过 JWT secret/API Key 的自动生成与 secrets.json 读写。
+// 仅与 WithAuthenticator 一起使用，且宿主需自行禁用本地登录与静态账号。
+func WithoutAutoSecrets() Option {
+	return func(o *Options) {
+		o.SkipAutoSecrets = true
+	}
+}
+
 // WithAuthenticator 注入宿主自定义认证器。
 // 在模块 Init 前注册进容器（键 services.KeyAuthenticator），优先于 user 模块的
 // 默认实现——user 模块检测到已注册时会跳过默认认证器。
@@ -229,5 +243,12 @@ func WithAuthenticator(a services.Authenticator) Option {
 func WithAuthorizer(a services.Authorizer) Option {
 	return func(o *Options) {
 		o.Authorizer = a
+	}
+}
+
+// WithChatLimiterKey 自定义聊天直通限流键，便于多租户宿主按真实用户而不是分区名限流。
+func WithChatLimiterKey(fn services.ChatLimiterKeyFunc) Option {
+	return func(o *Options) {
+		o.ChatLimiterKey = fn
 	}
 }

@@ -222,3 +222,36 @@ func TestSaveRunLog_InstanceAttribution(t *testing.T) {
 		t.Errorf("plain event chainId=%q instanceKey=%q, want chainId=thing_chain empty instanceKey", plain.ChainId, plain.InstanceKey)
 	}
 }
+
+// 历史含 @ 的链 id：isChain 能识别时不拆成实例
+func TestSaveRunLog_LegacyChainIdWithAt(t *testing.T) {
+	fake := &capturingRunLogStore{}
+	svc := &runLogServiceImpl{
+		cfg:   &config.Config{},
+		store: fake,
+		isChain: func(_, id string) bool {
+			return id == "legacy@chain"
+		},
+	}
+	save := func(id string) {
+		snapshot := types.RuleChainRunSnapshot{}
+		snapshot.RuleChain.RuleChain.ID = id
+		snapshot.StartTs = time.Now().UnixMilli()
+		snapshot.EndTs = snapshot.StartTs + 10
+		if err := svc.SaveRunLog("admin", nil, snapshot, runlogutil.LevelSummary, "manual"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("legacy@chain")
+	save("base@instance")
+	if len(fake.events) != 2 {
+		t.Fatalf("saved %d events, want 2", len(fake.events))
+	}
+	legacy, inst := fake.events[0], fake.events[1]
+	if legacy.ChainId != "legacy@chain" || legacy.InstanceKey != "" {
+		t.Errorf("legacy chain event chainId=%q instanceKey=%q, want unsplit", legacy.ChainId, legacy.InstanceKey)
+	}
+	if inst.ChainId != "base" || inst.InstanceKey != "instance" {
+		t.Errorf("instance event chainId=%q instanceKey=%q, want base/instance", inst.ChainId, inst.InstanceKey)
+	}
+}

@@ -52,14 +52,18 @@ func main() {
 |---|---|
 | `app.WithConfig(cfg)` | 编程式配置（优先于 ConfigFile） |
 | `app.WithConfigFile(path)` | 配置文件路径 |
-| `app.WithModules(m...)` | 加载模块；`bootstrap.DefaultModules()` 为全量 |
+| `app.WithModules(m...)` | 加载模块；`bootstrap.DefaultModules()` 为全量（含 `IoTPoint`），`bootstrap.CoreModules()` 不含该业务模块 |
 | `app.WithStoreProvider(p)` | 自定义存储（如 gorm 数据库实现） |
 | `app.WithAuthenticator(a)` | 宿主认证器：把宿主 JWT/会话翻译为 `*model.UserContext`。**UserContext.Username 是 store 层的数据分区键**（多租户场景映射为租户 ID），真实身份放 `Attrs` |
-| `app.WithAuthorizer(a)` | 宿主授权器：把 `resource\|action` 映射为宿主权限点做 RBAC |
+| `app.WithAuthorizer(a)` | 宿主授权器：把 `resource\|action` 映射为宿主权限点做 RBAC。资源名常量见 `services.Resource*`；资源名迁移过的端点可通过可选接口 `services.ResourceSupportAuthorizer` 声明支持，否则回退旧资源 |
 | `app.WithTypesLogger(l)` | 注入宿主日志框架 |
 | `app.WithoutAutoMkdir()` | 宿主自管目录时禁用自动建目录 |
+| `app.WithoutAutoSecrets()` | 宿主自定义认证器时跳过 JWT secret/API Key 生成与 `secrets.json` 读写，并自动关闭本地登录/用户路由 |
+| `app.WithChatLimiterKey(fn)` | 自定义聊天直通限流键（如用 `UserContext.Attrs` 的真实用户 ID）；不传按 `Username` 限流 |
 
 认证器/授权器经选项注入后，`user` 模块检测到容器已有实现会跳过自己的默认值（`RegisterIfAbsent` 语义）——不需要 `WithModuleOverride` 替换整个模块。
+
+`services.UserEngine`/`services.ConfigService` 保持 v1 冻结；实例能力与配置覆盖能力分别通过可选接口 `services.InstanceUserEngine`、`services.ConfigOverridesService` 提供，宿主自定义实现或 mock 不受新增方法影响。`IoTPoint` 路由由模块自身通过 `services.RouteContributor` 注册，未装配该模块时不存在点表模板路由。不含 IoT 组件的宿主可用 `bootstrap.CoreModules()` + 自选业务模块。
 
 ### bridge 选项（一站式构造）
 
@@ -106,6 +110,10 @@ store 层所有接口按第一参数 `username` 分区。嵌入模式的惯用�
 - `username` 会被拼进文件存储路径，务必校验字符集（如 `^[a-zA-Z0-9_-]+$`）防路径穿越。
 
 参考实现：gflow 的 `internal/bridge/auth.go`（GflowAuthenticator / GflowAuthorizer）。
+
+## 跨源策略
+
+管理 API、MCP 与调试 WS 默认只放行同源（`Origin` host 与请求 `Host` 一致或 `Origin` 为空）。同源单端口部署无需配置；跨源前端或反代改写 `Host` 时需在配置中显式列出 `cors_origins`（`*` 为全放行逃生开关，不推荐）。本地 dev 代理（如 Vite `changeOrigin`）应改写请求 `Origin` 为代理目标或配置对应来源。
 
 ## 嵌入 vs 独立部署
 

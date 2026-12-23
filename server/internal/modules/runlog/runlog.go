@@ -51,7 +51,18 @@ func (m *Module) Init(ctx *app.ModuleContext) error {
 	if err != nil {
 		return err
 	}
-	m.initDefaultService(storeProvider)
+	var isChain func(username, chainID string) bool
+	if mgr, err := app.GetAs[services.EngineManager](ctx.Container, services.KeyEngineManager); err == nil {
+		isChain = func(username, chainID string) bool {
+			ue, ok := mgr.Get(username)
+			if !ok {
+				return false
+			}
+			_, err := ue.RuleStore().Get(username, chainID)
+			return err == nil
+		}
+	}
+	m.initDefaultService(storeProvider, isChain)
 	if err := ctx.Container.Register(services.KeyRunLogService, services.RunLogService(defaultRunLogService)); err != nil {
 		return err
 	}
@@ -71,7 +82,7 @@ func (m *Module) Stop(_ context.Context) error {
 	return nil
 }
 
-func (m *Module) initDefaultService(storeProvider store.StoreProvider) {
+func (m *Module) initDefaultService(storeProvider store.StoreProvider, isChain func(username, chainID string) bool) {
 	s, err := storeProvider.GetRunLogStore()
 	if err != nil {
 		m.logger.Errorf("init run log store error: %s", err.Error())
@@ -79,18 +90,20 @@ func (m *Module) initDefaultService(storeProvider store.StoreProvider) {
 		// Off 级根本不写日志，无需异步队列，直接走底层 store（实际不会被调用）
 		if runlogutil.ParseLevel(m.cfg.RunLogMode) == runlogutil.LevelOff {
 			defaultRunLogService = &runLogServiceImpl{
-				cfg:    m.cfg,
-				logger: m.logger,
-				store:  s,
+				cfg:     m.cfg,
+				logger:  m.logger,
+				store:   s,
+				isChain: isChain,
 			}
 			return
 		}
 		// 非 Off 级套异步队列，避免回调路径阻塞规则链执行
 		m.asyncW = newAsyncRunLogWriter(s, m.logger)
 		defaultRunLogService = &runLogServiceImpl{
-			cfg:    m.cfg,
-			logger: m.logger,
-			store:  m.asyncW,
+			cfg:     m.cfg,
+			logger:  m.logger,
+			store:   m.asyncW,
+			isChain: isChain,
 		}
 	}
 }
@@ -116,9 +129,10 @@ func truncateSummary(s string) string {
 }
 
 type runLogServiceImpl struct {
-	cfg    *config.Config
-	logger types.Logger
-	store  store.RunLogStore
+	cfg     *config.Config
+	logger  types.Logger
+	store   store.RunLogStore
+	isChain func(username, chainID string) bool
 }
 
 func (s *runLogServiceImpl) SaveRunLog(username string, ctx types.RuleContext, snapshot types.RuleChainRunSnapshot, level runlogutil.Level, triggerSource string) error {
@@ -146,13 +160,15 @@ func (s *runLogServiceImpl) SaveRunLog(username string, ctx types.RuleContext, s
 	}
 
 	// 实例运行的引擎 id 是 链id@键：按引擎 id 落库，实例执行就进不了链的运行记录列表
-	//（按链 id 查询）。拆回链 id 归档，键记入 InstanceKey。链 id 本身含 @ 时会被当成
-	// 实例拆开，与调试日志 DebugSourceOf 同口径
+	//（按链 id 查询）。拆回链 id 归档，键记入 InstanceKey；存储中确有同名链时不拆，
+	// 兼容历史含 @ 的链 id
 	chainId := snapshot.RuleChain.RuleChain.ID
 	instanceKey := ""
 	if owner, key, ok := model.SplitInstanceId(chainId); ok {
-		chainId = owner
-		instanceKey = key
+		if s.isChain == nil || !s.isChain(username, chainId) {
+			chainId = owner
+			instanceKey = key
+		}
 	}
 	event := model.Event{
 		Id:            snapshot.Id,

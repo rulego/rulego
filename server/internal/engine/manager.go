@@ -47,6 +47,8 @@ type UserEngine struct {
 	workerPool   *rulegopool.WorkerPool
 	// 系统注入节点 id（share_http_server 主端点），热更重建跳过
 	systemNodeId string
+	// debugSources 缓存链 id 的来源判定（含 @ 的历史链 id 与实例 id 消歧）
+	debugSources sync.Map
 }
 
 // Manager 管理多租户用户引擎池
@@ -89,6 +91,35 @@ func (m *Manager) SetContainer(c *app.Container) {
 // SetEngineCreatedHook 注册用户引擎创建回调。执行时机与约束见 engineCreatedHook 字段注释。
 func (m *Manager) SetEngineCreatedHook(hook func(ue *UserEngine)) {
 	m.engineCreatedHook = hook
+}
+
+type debugSourcePair struct {
+	source      string
+	instanceKey string
+}
+
+// debugSourceOf 判定调试事件来源；@/try- 形态的 id 若在存储中确有同名链则按普通链处理
+func debugSourceOf(ue *UserEngine, chainId string) (string, string) {
+	source, instanceKey := runlog.DebugSourceOf(chainId)
+	if source == runlog.DebugSourceChain {
+		return source, instanceKey
+	}
+	// 试跑引擎 id 每次不同，不缓存，避免缓存无限增长
+	if source == runlog.DebugSourceTry {
+		if _, err := ue.RuleStore().Get(ue.username, chainId); err == nil {
+			return runlog.DebugSourceChain, ""
+		}
+		return source, instanceKey
+	}
+	if v, ok := ue.debugSources.Load(chainId); ok {
+		pair := v.(debugSourcePair)
+		return pair.source, pair.instanceKey
+	}
+	if _, err := ue.RuleStore().Get(ue.username, chainId); err == nil {
+		source, instanceKey = runlog.DebugSourceChain, ""
+	}
+	ue.debugSources.Store(chainId, debugSourcePair{source: source, instanceKey: instanceKey})
+	return source, instanceKey
 }
 
 // userExists 判断用户是否仍有效，用于在 InitUserEngines 时识别已删用户的残留目录。
@@ -711,7 +742,7 @@ func (ue *UserEngine) initRuleConfig() {
 		if err != nil {
 			errStr = err.Error()
 		}
-		source, instanceKey := runlog.DebugSourceOf(chainId)
+		source, instanceKey := debugSourceOf(ue, chainId)
 		logData := map[string]interface{}{
 			"chainId":      chainId,
 			"flowType":     flowType,

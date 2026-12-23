@@ -76,20 +76,32 @@ const (
 	BearerPrefix = "Bearer "
 )
 
-// ServerVersion 服务端版本号，由 GET /api/v1/version 返回。
-// var 以便发布流水线经 -ldflags -X 注入真实 tag；这里的默认值跟随仓库最新 tag，
-// 仅本地/未注入构建生效
-var ServerVersion = "1.0.0"
+// ServerVersion 服务端版本号默认值，仅本地/未注入构建使用
+const ServerVersion = "1.1.1"
+
+// BuildVersion 由发布流水线经 -ldflags -X 注入真实 tag
+var BuildVersion string
+
+// CurrentVersion 返回生效版本号：优先注入值，否则回退默认值
+func CurrentVersion() string {
+	if BuildVersion != "" {
+		return BuildVersion
+	}
+	return ServerVersion
+}
 
 // 权限资源名（authWithPermission 的 resource 入参）
 const (
-	ResourceRule   = "rule"
-	ResourceLog    = "log"
-	ResourceUser   = "user"
-	ResourceAudit  = "audit"
-	ResourceConfig = "config"
-	ResourceIot    = "iot"
-	ResourceSkill  = "skill"
+	ResourceRule        = "rule"
+	ResourceLog         = "log"
+	ResourceUser        = "user"
+	ResourceAudit       = "audit"
+	ResourceConfig      = "config"
+	ResourceComponent   = "component"
+	ResourceIot         = "iot"
+	ResourceSkill       = "skill"
+	ResourceLocale      = "locale"
+	ResourceMarketplace = "marketplace"
 )
 
 // 消息类型

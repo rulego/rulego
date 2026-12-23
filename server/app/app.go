@@ -492,6 +492,9 @@ func (a *App) registerOptionSPI() {
 	if a.opts.Authorizer != nil {
 		a.container.RegisterIfAbsent(services.KeyAuthorizer, a.opts.Authorizer)
 	}
+	if a.opts.ChatLimiterKey != nil {
+		a.container.RegisterIfAbsent(services.KeyChatLimiterKey, a.opts.ChatLimiterKey)
+	}
 }
 
 // ensureDataDirs 创建数据目录结构
@@ -520,10 +523,25 @@ func (a *App) checkSecurity() error {
 	if a.config == nil {
 		return nil
 	}
-	if err := a.config.ResolveSecurityDefaults(func(format string, args ...interface{}) {
-		a.typesLog.Warnf(format, args...)
-	}); err != nil {
-		return fmt.Errorf("resolve security defaults: %w", err)
+	skipSecrets := false
+	if a.opts.SkipAutoSecrets {
+		if a.opts.Authenticator != nil {
+			skipSecrets = true
+			a.typesLog.Infof("[security] auto-generated secrets disabled (host authenticator)")
+			if !a.config.DisableLocalAuth {
+				a.config.DisableLocalAuth = true
+				a.typesLog.Infof("[security] local login/users routes disabled with WithoutAutoSecrets")
+			}
+		} else {
+			a.typesLog.Warnf("[security] WithoutAutoSecrets ignored: default authenticator requires generated secrets")
+		}
+	}
+	if !skipSecrets {
+		if err := a.config.ResolveSecurityDefaults(func(format string, args ...interface{}) {
+			a.typesLog.Warnf(format, args...)
+		}); err != nil {
+			return fmt.Errorf("resolve security defaults: %w", err)
+		}
 	}
 	for username, passwordAndApiKey := range a.config.Users {
 		parts := splitPasswordAndApiKey(passwordAndApiKey)

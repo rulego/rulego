@@ -1,17 +1,19 @@
 package services
 
+import "github.com/rulego/rulego/server/internal/constants"
+
 // 授权资源名。端点通过 Authorizer SPI 传递这些字符串，修改或新增需考虑嵌入方兼容。
 const (
-	ResourceRule        = "rule"
-	ResourceLog         = "log"
-	ResourceUser        = "user"
-	ResourceAudit       = "audit"
-	ResourceConfig      = "config"
-	ResourceComponent   = "component"
-	ResourceIot         = "iot"
-	ResourceSkill       = "skill"
-	ResourceLocale      = "locale"
-	ResourceMarketplace = "marketplace"
+	ResourceRule        = constants.ResourceRule
+	ResourceLog         = constants.ResourceLog
+	ResourceUser        = constants.ResourceUser
+	ResourceAudit       = constants.ResourceAudit
+	ResourceConfig      = constants.ResourceConfig
+	ResourceComponent   = constants.ResourceComponent
+	ResourceIot         = constants.ResourceIot
+	ResourceSkill       = constants.ResourceSkill
+	ResourceLocale      = constants.ResourceLocale
+	ResourceMarketplace = constants.ResourceMarketplace
 )
 
 // ResourceSupportAuthorizer 是 Authorizer 的可选扩展：声明授权器认识的资源名。

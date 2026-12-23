@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/rulego/rulego/server/config"
+	"github.com/rulego/rulego/server/model"
 )
 
 // 安全默认值解析失败（secrets.json 不可读/写）时 Init 必须中止启动，而非带空 JWT secret 降级运行。
@@ -117,5 +119,57 @@ func TestAppStopWithoutStart(t *testing.T) {
 	// Stop should work even without Start
 	if err := app.Stop(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type stubAuthenticator struct{}
+
+func (stubAuthenticator) Authenticate(string) (*model.UserContext, error) {
+	return nil, errors.New("not used")
+}
+
+func TestWithoutAutoSecretsSkipsSecretsFile(t *testing.T) {
+	dataDir := t.TempDir()
+	// secrets.json 是目录，若尝试读写会失败
+	if err := os.MkdirAll(filepath.Join(dataDir, "secrets.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.DataDir = dataDir
+	cfg.Server = "127.0.0.1:0"
+
+	application := New(
+		WithConfig(&cfg),
+		WithModules(&testModule{name: "test", priority: 10}),
+		WithAuthenticator(stubAuthenticator{}),
+		WithoutAutoSecrets(),
+	)
+	if err := application.Init(); err != nil {
+		t.Fatalf("Init with WithoutAutoSecrets should succeed: %v", err)
+	}
+	if application.Config().JwtSecretKey != "" {
+		t.Errorf("JwtSecretKey = %q, want empty when auto secrets disabled", application.Config().JwtSecretKey)
+	}
+	if !application.Config().DisableLocalAuth {
+		t.Error("DisableLocalAuth should be forced true when WithoutAutoSecrets takes effect")
+	}
+}
+
+func TestWithoutAutoSecretsIgnoredWithoutCustomAuthenticator(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dataDir, "secrets.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.DataDir = dataDir
+	cfg.Server = "127.0.0.1:0"
+
+	application := New(
+		WithConfig(&cfg),
+		WithModules(&testModule{name: "test", priority: 10}),
+		WithoutAutoSecrets(),
+	)
+	if err := application.Init(); err == nil {
+		t.Fatal("Init should still resolve secrets without a custom authenticator")
 	}
 }

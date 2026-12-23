@@ -10,6 +10,12 @@ import (
 	"github.com/rulego/rulego/server/internal/constants"
 )
 
+func TestCreateTokenRejectsEmptySecret(t *testing.T) {
+	if _, err := createToken(&config.Config{}, ruleGoClaim{}); err == nil {
+		t.Fatal("createToken with empty JWT secret should fail")
+	}
+}
+
 func TestExtractAuthorization(t *testing.T) {
 	setHeader := func(exchange *endpointApi.Exchange, key, value string) {
 		exchange.In.Headers().Set(key, value)
@@ -86,7 +92,7 @@ func TestAuthWithPermission(t *testing.T) {
 		srv := newAuthServer(false)
 		exchange := newTestExchange(t)
 		exchange.In.Headers().Set("Authorization", "Bearer expired-or-garbage")
-		if !srv.authWithPermission("rule", "read")(nil, exchange) {
+		if !srv.authWithPermission(constants.ResourceRule, "read")(nil, exchange) {
 			t.Fatal("expected request to pass")
 		}
 		if outStatus(exchange) == 401 {
@@ -102,7 +108,7 @@ func TestAuthWithPermission(t *testing.T) {
 		srv.config.Users = map[string]string{"admin": "pass,admin-key"}
 		srv.config.InitUserMap()
 		exchange := newTestExchange(t)
-		if !srv.authWithPermission("config", "write")(nil, exchange) {
+		if !srv.authWithPermission(constants.ResourceConfig, "write")(nil, exchange) {
 			t.Fatalf("expected anonymous admin to pass config:write, got status %d", outStatus(exchange))
 		}
 	})
@@ -111,7 +117,7 @@ func TestAuthWithPermission(t *testing.T) {
 		srv := newAuthServer(true)
 		exchange := newTestExchange(t)
 		exchange.In.Headers().Set("Authorization", "Bearer expired-or-garbage")
-		if srv.authWithPermission("rule", "read")(nil, exchange) {
+		if srv.authWithPermission(constants.ResourceRule, "read")(nil, exchange) {
 			t.Fatal("expected request to be rejected")
 		}
 		if outStatus(exchange) != 401 {

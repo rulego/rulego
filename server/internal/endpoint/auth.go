@@ -2,6 +2,7 @@ package endpoint
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -132,6 +133,9 @@ func cleanupLimiter(l *loginLimiter) {
 }
 
 func createToken(cfg *config.Config, claim ruleGoClaim) (*string, error) {
+	if cfg == nil || cfg.JwtSecretKey == "" {
+		return nil, errors.New("jwt secret is not configured")
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claim)
 	tokenStr, err := token.SignedString([]byte(cfg.JwtSecretKey))
 	if err != nil {
@@ -215,6 +219,7 @@ func (s *Server) authWithPermissionHooked(resource, action, legacyResource, lega
 					return false
 				}
 			}
+			s.markChatLimiterKey(exchange, userCtx)
 			if onAuthorized != nil {
 				onAuthorized(exchange, userCtx)
 			}
@@ -255,10 +260,22 @@ func (s *Server) authWithPermissionHooked(resource, action, legacyResource, lega
 				return false
 			}
 		}
+		s.markChatLimiterKey(exchange, userCtx)
 		if onAuthorized != nil {
 			onAuthorized(exchange, userCtx)
 		}
 		return true
+	}
+}
+
+const chatLimiterKeyMetaKey = "_rgChatLimiterKey"
+
+func (s *Server) markChatLimiterKey(exchange *endpointApi.Exchange, userCtx *model.UserContext) {
+	if s.chatLimiterKey == nil || userCtx == nil {
+		return
+	}
+	if key := s.chatLimiterKey(userCtx); key != "" {
+		exchange.In.GetMsg().Metadata.PutValue(chatLimiterKeyMetaKey, key)
 	}
 }
 

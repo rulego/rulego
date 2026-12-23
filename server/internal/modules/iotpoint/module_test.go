@@ -105,6 +105,11 @@ func TestMigrateLegacyTemplates(t *testing.T) {
 		if err := os.MkdirAll(legacy, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		for _, user := range []string{"tenant-a", "tenant-b"} {
+			if err := os.MkdirAll(filepath.Join(cfg.DataDir, "workflows", user), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
 		custom := PointTemplate{Id: "legacy-custom", Name: "Legacy", Points: []map[string]interface{}{}}
 		b, _ := json.Marshal(custom)
 		if err := os.WriteFile(filepath.Join(legacy, "legacy-custom.json"), b, 0o644); err != nil {
@@ -116,7 +121,9 @@ func TestMigrateLegacyTemplates(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if _, err := m.Get("admin", "legacy-custom"); err != nil {
-		t.Fatalf("legacy custom template should migrate to default user: %v", err)
+	for _, user := range []string{"admin", "tenant-a", "tenant-b"} {
+		if _, err := m.Get(user, "legacy-custom"); err != nil {
+			t.Fatalf("legacy custom template should migrate to %s: %v", user, err)
+		}
 	}
 }

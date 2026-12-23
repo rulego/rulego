@@ -6,6 +6,7 @@ import (
 
 	"github.com/rulego/rulego/server/app"
 	"github.com/rulego/rulego/server/config"
+	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/server/model"
 	"github.com/rulego/rulego/server/services"
 )
@@ -60,7 +61,7 @@ func TestAuthWithPermission_DeniedAuditedAndSampled(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		exchange := newTestExchange(t)
 		exchange.In.Headers().Set("Authorization", "Bearer some-token")
-		if srv.authWithPermission("rule", "write")(nil, exchange) {
+		if srv.authWithPermission(constants.ResourceRule, "write")(nil, exchange) {
 			t.Fatal("viewer write should be denied")
 		}
 	}

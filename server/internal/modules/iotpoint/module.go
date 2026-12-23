@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/rulego/rulego/api/types"
 	endpointApi "github.com/rulego/rulego/api/types/endpoint"
 	"github.com/rulego/rulego/endpoint"
 	"github.com/rulego/rulego/server/app"
@@ -22,6 +21,7 @@ import (
 	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/server/model"
 	"github.com/rulego/rulego/server/services"
+	"github.com/rulego/rulego/server/store"
 )
 
 const (
@@ -57,16 +57,16 @@ func (m *Module) Priority() int { return Priority }
 
 func (m *Module) Init(ctx *app.ModuleContext) error {
 	m.cfg = ctx.Config
-	m.migrateLegacyTemplates(ctx.Logger)
+	m.migrateLegacyTemplates(ctx)
 	return ctx.Container.Register(services.KeyIoTPointService, m)
 }
 
 func (m *Module) Start(_ context.Context) error { return nil }
 func (m *Module) Stop(_ context.Context) error  { return nil }
 
-// migrateLegacyTemplates 把旧版全局目录中的自定义模板迁到默认用户名空间
-func (m *Module) migrateLegacyTemplates(logger types.Logger) {
-	if m.cfg == nil || !validUsername(m.cfg.DefaultUsername) {
+// migrateLegacyTemplates 把旧版全局目录中的自定义模板复制到所有现有用户空间
+func (m *Module) migrateLegacyTemplates(ctx *app.ModuleContext) {
+	if m.cfg == nil {
 		return
 	}
 	legacyDir := filepath.Join(m.cfg.DataDir, "iot", "point-templates")
@@ -75,7 +75,7 @@ func (m *Module) migrateLegacyTemplates(logger types.Logger) {
 		return
 	}
 	builtins := builtinTemplatesMap()
-	migrated := 0
+	var templates []PointTemplate
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
 			continue
@@ -91,17 +91,66 @@ func (m *Module) migrateLegacyTemplates(logger types.Logger) {
 		if _, ok := builtins[tpl.Id]; ok {
 			continue
 		}
-		if _, err := os.Stat(m.filePath(m.cfg.DefaultUsername, tpl.Id)); err == nil {
-			continue
-		}
-		if err := m.write(m.cfg.DefaultUsername, tpl); err != nil {
-			continue
-		}
-		migrated++
+		templates = append(templates, tpl)
 	}
-	if migrated > 0 && logger != nil {
-		logger.Infof("migrated %d legacy point templates to user %q", migrated, m.cfg.DefaultUsername)
+	if len(templates) == 0 {
+		return
 	}
+	users := m.existingUsers(ctx)
+	migrated := 0
+	for _, username := range users {
+		for _, tpl := range templates {
+			if _, err := os.Stat(m.filePath(username, tpl.Id)); err == nil {
+				continue
+			}
+			if err := m.write(username, tpl); err != nil {
+				continue
+			}
+			migrated++
+		}
+	}
+	if migrated > 0 && ctx.Logger != nil {
+		ctx.Logger.Infof("migrated %d legacy point templates to %d users", migrated, len(users))
+	}
+}
+
+func (m *Module) existingUsers(ctx *app.ModuleContext) []string {
+	seen := make(map[string]bool)
+	add := func(username string) {
+		if validUsername(username) {
+			seen[username] = true
+		}
+	}
+	if ctx.Container != nil {
+		if provider, err := app.GetAs[store.StoreProvider](ctx.Container, "store.provider"); err == nil {
+			if userStore, err := provider.GetUserStore(); err == nil && userStore != nil {
+				for _, user := range userStore.List() {
+					add(user.Username)
+				}
+			}
+			if lister, ok := provider.(interface{ ListUsernames() ([]string, error) }); ok {
+				if names, err := lister.ListUsernames(); err == nil {
+					for _, name := range names {
+						add(name)
+					}
+				}
+			}
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(m.cfg.DataDir, constants.DirWorkflows)); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				add(e.Name())
+			}
+		}
+	}
+	add(m.cfg.DefaultUsername)
+	users := make([]string, 0, len(seen))
+	for username := range seen {
+		users = append(users, username)
+	}
+	sort.Strings(users)
+	return users
 }
 
 // List 列出模板，可按协议/分类筛选。

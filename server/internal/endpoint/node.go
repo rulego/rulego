@@ -20,7 +20,7 @@ func (s *Server) registerNodeRoutes(ep endpointApi.HttpEndpoint) {
 	base := s.apiBasePath()
 
 	// GET /shared-nodes - 获取共享节点列表
-	ep.GET(endpoint.NewRouter().From(base + "/shared-nodes").Process(s.authWithPermission("component", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/shared-nodes").Process(s.authWithPermission(constants.ResourceComponent, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		nodeSvc, ok := getService[services.NodeService](s, exchange, services.KeyNodeService)
 		if !ok {
 			return false
@@ -43,7 +43,7 @@ func (s *Server) registerNodeRoutes(ep endpointApi.HttpEndpoint) {
 
 	// GET /shared-node-statuses - 共享节点连接状态
 	// 不能挂在 /shared-nodes/ 下：httprouter 同一方法树内静态段与 :id 通配符不能共存
-	ep.GET(endpoint.NewRouter().From(base + "/shared-node-statuses").Process(s.authWithPermission("component", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/shared-node-statuses").Process(s.authWithPermission(constants.ResourceComponent, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		username := metadataUsername(exchange)
 		if username == "" {
 			username = s.config.DefaultUsername
@@ -74,7 +74,7 @@ func (s *Server) registerNodeRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// POST /shared-nodes/:id/:type - 添加/更新共享节点
-	ep.POST(endpoint.NewRouter().From(base + "/shared-nodes/:id/:type").Process(s.authWithPermission("component", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/shared-nodes/:id/:type").Process(s.authWithPermission(constants.ResourceComponent, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		nodeSvc, ok := getService[services.NodeService](s, exchange, services.KeyNodeService)
 		if !ok {
 			return false
@@ -112,7 +112,7 @@ func (s *Server) registerNodeRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// GET /shared-nodes/:id/:type - 获取共享节点
-	ep.GET(endpoint.NewRouter().From(base + "/shared-nodes/:id/:type").Process(s.authWithPermission("component", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/shared-nodes/:id/:type").Process(s.authWithPermission(constants.ResourceComponent, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		nodeSvc, ok := getService[services.NodeService](s, exchange, services.KeyNodeService)
 		if !ok {
 			return false
@@ -131,7 +131,7 @@ func (s *Server) registerNodeRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// DELETE /shared-nodes/:id/:type - 删除共享节点
-	ep.DELETE(endpoint.NewRouter().From(base + "/shared-nodes/:id/:type").Process(s.authWithPermission("component", "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.DELETE(endpoint.NewRouter().From(base + "/shared-nodes/:id/:type").Process(s.authWithPermission(constants.ResourceComponent, "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		nodeSvc, ok := getService[services.NodeService](s, exchange, services.KeyNodeService)
 		if !ok {
 			return false
@@ -153,7 +153,7 @@ func (s *Server) registerNodeRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// GET /dynamic-components - 获取动态组件列表
-	ep.GET(endpoint.NewRouter().From(base + "/dynamic-components").Process(s.authWithPermission("component", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/dynamic-components").Process(s.authWithPermission(constants.ResourceComponent, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		nodeSvc, ok := getService[services.NodeService](s, exchange, services.KeyNodeService)
 		if !ok {
 			return false
@@ -174,7 +174,7 @@ func (s *Server) registerNodeRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// GET /dynamic-components/:id - 获取动态组件 DSL
-	ep.GET(endpoint.NewRouter().From(base + "/dynamic-components/:id").Process(s.authWithPermission("component", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/dynamic-components/:id").Process(s.authWithPermission(constants.ResourceComponent, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		if !validateId(metadataValue(exchange, constants.KeyId)) {
 			writeBadRequest(exchange, fmt.Errorf("invalid component id"))
 			return false
@@ -193,7 +193,7 @@ func (s *Server) registerNodeRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// POST /dynamic-components/:id - 安装/升级动态组件
-	ep.POST(endpoint.NewRouter().From(base + "/dynamic-components/:id").Process(s.authWithPermission("component", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/dynamic-components/:id").Process(s.authWithPermission(constants.ResourceComponent, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		if !validateId(metadataValue(exchange, constants.KeyId)) {
 			writeBadRequest(exchange, fmt.Errorf("invalid component id"))
 			return false
@@ -218,7 +218,7 @@ func (s *Server) registerNodeRoutes(ep endpointApi.HttpEndpoint) {
 	}).End())
 
 	// DELETE /dynamic-components/:id - 卸载动态组件
-	ep.DELETE(endpoint.NewRouter().From(base + "/dynamic-components/:id").Process(s.authWithPermission("component", "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.DELETE(endpoint.NewRouter().From(base + "/dynamic-components/:id").Process(s.authWithPermission(constants.ResourceComponent, "delete")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		if !validateId(metadataValue(exchange, constants.KeyId)) {
 			writeBadRequest(exchange, fmt.Errorf("invalid component id"))
 			return false

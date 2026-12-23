@@ -16,7 +16,7 @@ const (
 )
 
 // DebugSourceOf 按调试事件携带的链 id 判定来源与实例键。
-// 实例键字符集不含 @，链 id 本身也不含 @（分隔符唯一），取最后一个 @ 分割。
+// 取最后一个 @ 分割；调用方需确认存储中不存在同名链（历史链 id 可含 @）。
 func DebugSourceOf(chainId string) (source, instanceKey string) {
 	if strings.HasPrefix(chainId, tryEnginePrefix) {
 		return DebugSourceTry, ""

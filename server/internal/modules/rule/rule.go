@@ -278,15 +278,20 @@ func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
 	if err := json.Unmarshal(def, &ruleChain); err != nil {
 		return err
 	}
-	// 链 ID 统一为存储键 chainId
+	// 链 ID 统一为存储键 chainId；@ 预留给实例运行 id，新建链禁止携带
+	stored, storedErr := ue.RuleStore().GetAsRuleChain(username, chainId)
+	storeExists := storedErr == nil
+	if !storeExists && strings.Contains(chainId, "@") {
+		return errors.New("invalid rule chain id: @ is reserved for instances")
+	}
 	ruleChain.RuleChain.ID = chainId
 	// 实例只经实例管理接口修改。已有链沿用存储里的实例，提交内容里的同名键不作数：
 	// 编辑器整包回写带的是打开那一刻的实例，照单全收会把期间的实例变更回退。
 	// 只有新建的链（导入、复制）才接受提交的实例
-	if stored, err := ue.RuleStore().GetAsRuleChain(username, chainId); err == nil {
+	if storeExists {
 		if instances := model.ParseInstances(&stored); len(instances) > 0 {
 			model.SetInstances(&ruleChain, instances)
-		} else if ruleChain.RuleChain.AdditionalInfo != nil {
+		} else if raw, ok := ruleChain.RuleChain.AdditionalInfo[constants.KeyInstances]; ok && isInstanceListValue(raw) {
 			delete(ruleChain.RuleChain.AdditionalInfo, constants.KeyInstances)
 		}
 	} else if err := rejectChainConflicts(ue, username, chainId, model.ParseInstances(&ruleChain), nil); err != nil {
@@ -312,26 +317,12 @@ func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
 	if err != nil {
 		return err
 	}
-	// 落库前构建校验:节点未注册/Init 失败在此拦截,部署失败不再污染存储
-	// (否则坏 DSL 落库,旧链继续跑但重启加载失败)。
-	if err = validateChainBuild(b, ue.RuleConfig()); err != nil {
+	// 落库前校验：结构/节点类型始终检查；完整构建（Init/端点）仅对上线链执行
+	if err = validateChainStructure(b, ue.RuleConfig()); err != nil {
 		return fmt.Errorf("validate chain: %w", err)
 	}
-	// 实例整体校验；链会上线时，每个启用的实例再按各自的参数完整构建一遍。
-	// 放在落库前：否则实例部署失败会带着旧逻辑继续跑，而文件已经是新逻辑
-	if instances := model.ParseInstances(&ruleChain); len(instances) > 0 {
-		if err = model.ValidateInstances(&ruleChain, instances); err != nil {
-			return fmt.Errorf("validate instances: %w", err)
-		}
-		if !ruleChain.RuleChain.Disabled {
-			for _, inst := range instances {
-				if inst.Enabled {
-					if err := validateInstanceBuild(b, inst, ue.RuleConfig()); err != nil {
-						return fmt.Errorf("validate instance %s: %w", inst.Key, err)
-					}
-				}
-			}
-		}
+	if err = validateChainForDeploy(b, &ruleChain, ue.RuleConfig()); err != nil {
+		return err
 	}
 	if err = ue.RuleStore().Save(username, chainId, b); err != nil {
 		return err
@@ -340,7 +331,75 @@ func (m *Module) SaveAndLoad(username, chainId string, def []byte) error {
 	if ruleChain.RuleChain.Disabled {
 		return m.undeployLocked(username, chainId)
 	}
-	return m.deployLocked(username, chainId)
+	return m.deployLocked(username, chainId, false)
+}
+
+// isInstanceListValue 判断提交的 additionalInfo.instances 是否形如实例数组（含实例字段），
+// 非实例形态的同名自定义键保留原样
+func isInstanceListValue(raw interface{}) bool {
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return false
+	}
+	var items []map[string]interface{}
+	if json.Unmarshal(b, &items) != nil {
+		return false
+	}
+	for _, item := range items {
+		for _, field := range []string{"key", "name", "enabled", "vars"} {
+			if _, ok := item[field]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validateChainStructure 校验 DSL 可解析、节点类型已注册，不执行节点 Init
+func validateChainStructure(def []byte, cfg types.Config) error {
+	var ruleChain types.RuleChain
+	if err := json.Unmarshal(def, &ruleChain); err != nil {
+		return err
+	}
+	reg := cfg.ComponentsRegistry
+	if reg == nil {
+		reg = rulegoengine.Registry
+	}
+	for _, node := range ruleChain.Metadata.Nodes {
+		if node == nil || node.Type == "" {
+			return errors.New("node type is empty")
+		}
+		if _, err := reg.NewNode(node.Type); err != nil {
+			return fmt.Errorf("component not found: %s", node.Type)
+		}
+	}
+	return nil
+}
+
+// validateChainForDeploy 校验将上线的链：disabled 草稿只做实例配置校验，
+// 上线链再完整构建链与启用的实例
+func validateChainForDeploy(def []byte, ruleChain *types.RuleChain, cfg types.Config) error {
+	instances := model.ParseInstances(ruleChain)
+	if len(instances) > 0 {
+		if err := model.ValidateInstances(ruleChain, instances); err != nil {
+			return fmt.Errorf("validate instances: %w", err)
+		}
+	}
+	if ruleChain.RuleChain.Disabled {
+		return nil
+	}
+	if err := validateChainBuild(def, cfg); err != nil {
+		return fmt.Errorf("validate chain: %w", err)
+	}
+	for _, inst := range instances {
+		if !inst.Enabled {
+			continue
+		}
+		if err := validateInstanceBuild(def, inst, cfg); err != nil {
+			return fmt.Errorf("validate instance %s: %w", inst.Key, err)
+		}
+	}
+	return nil
 }
 
 // validateChainBuild 用不入池的独立引擎实例完整构建 DSL：节点注册与 Init。
@@ -392,10 +451,11 @@ func (m *Module) Deploy(username, chainId string) error {
 	}
 	unlock := m.lockChainOp(username, chainId)
 	defer unlock()
-	return m.deployLocked(username, chainId)
+	return m.deployLocked(username, chainId, true)
 }
 
-func (m *Module) deployLocked(username, chainId string) error {
+// deployLocked 部署/重载链；validate=false 用于 SaveAndLoad 已在落库前完成校验的场景
+func (m *Module) deployLocked(username, chainId string, validate bool) error {
 	ue, err := m.getUserEngine(username)
 	if err != nil {
 		return err
@@ -412,6 +472,14 @@ func (m *Module) deployLocked(username, chainId string) error {
 	def, err = json.Marshal(ruleChain)
 	if err != nil {
 		return err
+	}
+	if validate {
+		if err = validateChainStructure(def, ue.RuleConfig()); err != nil {
+			return fmt.Errorf("validate chain: %w", err)
+		}
+		if err = validateChainForDeploy(def, &ruleChain, ue.RuleConfig()); err != nil {
+			return err
+		}
 	}
 	if model.HasInstances(&ruleChain) {
 		// 带实例的链：对齐运行态（默认执行器 + 实例）。保存/部署全量重建在跑的实例——
@@ -456,7 +524,7 @@ func (m *Module) undeployLocked(username, chainId string) error {
 		return err
 	}
 	// 实例的 enabled 标记保留，重新部署时恢复同一组实例
-	ue.StopChain(chainId)
+	stopChain(ue, chainId)
 	ruleChain.RuleChain.Disabled = true
 	b, err := json.Marshal(ruleChain)
 	if err != nil {
@@ -536,7 +604,7 @@ func (m *Module) Delete(username, chainId string) error {
 		return fmt.Errorf("系统内置智能体不允许删除")
 	}
 	// 实例随链文件一起删除，运行中的实例与调试数据一并清理
-	ue.StopChain(chainId)
+	stopChain(ue, chainId)
 	for _, inst := range model.ParseInstances(&chain) {
 		runlog.DefaultDebugDataStore.Clear(username, model.InstanceId(chainId, inst.Key))
 	}
@@ -627,17 +695,29 @@ func (m *Module) SaveBaseInfo(username, chainId string, baseInfo types.RuleChain
 		return err
 	}
 	def := types.RuleChain{RuleChain: baseInfo}
-	// Keep the chain ID aligned with the storage key.
+	// 新建链不允许带 @（预留给实例运行 id）
+	if strings.Contains(chainId, "@") {
+		return errors.New("invalid rule chain id: @ is reserved for instances")
+	}
 	def.RuleChain.ID = chainId
-	// 新建只落库不进引擎池：引擎池只收运行中的链（initChain 拒绝 disabled DSL），
-	// 上线走显式 Deploy
-	def.RuleChain.Disabled = true
 	m.fillAdditionalInfo(ue, &def)
 	defBytes, err := json.Marshal(def)
 	if err != nil {
 		return err
 	}
-	return ue.RuleStore().Save(username, chainId, defBytes)
+	if err := ue.RuleStore().Save(username, chainId, defBytes); err != nil {
+		return err
+	}
+	// 旧客户端不带 disabled（false）时保持建即部署；显式 disabled=true 只落库不上线
+	if !def.RuleChain.Disabled {
+		if _, err := ue.Pool().New(chainId, defBytes, rulego.WithConfig(ue.RuleConfig())); err != nil {
+			if delErr := ue.RuleStore().Delete(username, chainId); delErr != nil {
+				m.logger.Errorf("rollback newly created chain %s after deploy failure: %v", chainId, delErr)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // applyBaseInfo 把基础信息合并进链定义：保留定义里已有的 systemAgent 标记

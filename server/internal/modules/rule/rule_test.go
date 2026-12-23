@@ -523,18 +523,21 @@ func TestRuleModule_SaveBaseInfo_UndeployedChain(t *testing.T) {
 	}
 }
 
-// /base 新建链只落库不进引擎池：落库 DSL 带 disabled=true，Deploy 后才可执行
-func TestRuleModule_SaveBaseInfo_NewChainNotDeployed(t *testing.T) {
+// /base 新建链按 disabled 决定是否部署：缺省/false 保持建即部署，true 只落库
+func TestRuleModule_SaveBaseInfo_NewChainRespectsDisabled(t *testing.T) {
 	m, _ := setupRuleModule(t)
 	if err := m.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := m.SaveBaseInfo("admin", "fresh-base", types.RuleChainBaseInfo{Name: "Fresh"}); err != nil {
+	// 旧客户端不传 disabled：保持建即部署
+	if err := m.SaveBaseInfo("admin", "fresh-online", types.RuleChainBaseInfo{Name: "Fresh"}); err != nil {
 		t.Fatalf("SaveBaseInfo new chain: %v", err)
 	}
-
-	def, err := m.Get("admin", "fresh-base")
+	if _, ok := m.GetEngine("admin", "fresh-online"); !ok {
+		t.Error("new chain with disabled=false should be deployed")
+	}
+	def, err := m.Get("admin", "fresh-online")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -542,13 +545,29 @@ func TestRuleModule_SaveBaseInfo_NewChainNotDeployed(t *testing.T) {
 	if err := json.Unmarshal(def, &saved); err != nil {
 		t.Fatalf("unmarshal saved def: %v", err)
 	}
+	if saved.RuleChain.Disabled {
+		t.Error("new chain with disabled=false should not be stored disabled")
+	}
+
+	// 显式 disabled=true：只落库不进引擎池，Deploy 后才可执行
+	if err := m.SaveBaseInfo("admin", "fresh-offline", types.RuleChainBaseInfo{Name: "Fresh Offline", Disabled: true}); err != nil {
+		t.Fatalf("SaveBaseInfo disabled chain: %v", err)
+	}
+	def, err = m.Get("admin", "fresh-offline")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	saved = types.RuleChain{}
+	if err := json.Unmarshal(def, &saved); err != nil {
+		t.Fatalf("unmarshal saved def: %v", err)
+	}
 	if !saved.RuleChain.Disabled {
-		t.Error("new chain created via base info should be stored disabled (not auto-deployed)")
+		t.Error("new chain with disabled=true should be stored disabled")
 	}
-	if _, ok := m.GetEngine("admin", "fresh-base"); ok {
-		t.Error("new chain should not enter the engine pool on creation")
+	if _, ok := m.GetEngine("admin", "fresh-offline"); ok {
+		t.Error("disabled new chain should not enter the engine pool")
 	}
-	if err := m.Deploy("admin", "fresh-base"); err != nil {
+	if err := m.Deploy("admin", "fresh-offline"); err != nil {
 		t.Fatalf("Deploy after create: %v", err)
 	}
 }
@@ -1090,22 +1109,32 @@ func TestSaveAndLoad_NewChainRejectsInstanceIdConflict(t *testing.T) {
 		return []byte(fmt.Sprintf(`{"ruleChain": {"id": %q, "name": %q}, "metadata": {"nodes": [], "connections": []}}`, id, id))
 	}
 
-	// 先把目标实例运行 id 落成一条普通链
-	if err := m.SaveAndLoad("admin", "tpl@g1", plain("tpl@g1")); err != nil {
-		t.Fatalf("SaveAndLoad(tpl@g1): %v", err)
+	// 新建链 id 不允许带 @（实例运行 id 保留分隔符）
+	if err := m.SaveAndLoad("admin", "new@g1", plain("new@g1")); err == nil ||
+		!strings.Contains(err.Error(), "@ is reserved") {
+		t.Fatalf("new chain id with @ should be rejected, err = %v", err)
+	}
+
+	// 先把目标实例运行 id 落成一条历史普通链（直接写存储，绕过新建校验）
+	ue, err := m.getUserEngine("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ue.RuleStore().Save("admin", "tpl@g1", plain("tpl@g1")); err != nil {
+		t.Fatalf("seed legacy chain tpl@g1: %v", err)
 	}
 	conflicting := `{
 		"ruleChain": {"id": "tpl", "name": "tpl", "additionalInfo": {"instances": [{"key": "g1", "enabled": true}]}},
 		"metadata": {"nodes": [], "connections": []}
 	}`
-	err := m.SaveAndLoad("admin", "tpl", []byte(conflicting))
+	err = m.SaveAndLoad("admin", "tpl", []byte(conflicting))
 	if err == nil || !strings.Contains(err.Error(), "conflicts with existing rule chain") {
 		t.Errorf("new chain with occupied instance id: err = %v, want conflict", err)
 	}
 
-	// 已有链：提交的实例不作数，即使撞上同名链也不拦截
-	if err := m.SaveAndLoad("admin", "other@g1", plain("other@g1")); err != nil {
-		t.Fatalf("SaveAndLoad(other@g1): %v", err)
+	// 已有链：提交的实例不作数，即使撞上同名历史链也不拦截
+	if err := ue.RuleStore().Save("admin", "other@g1", plain("other@g1")); err != nil {
+		t.Fatalf("seed legacy chain other@g1: %v", err)
 	}
 	if err := m.SaveAndLoad("admin", "other", plain("other")); err != nil {
 		t.Fatalf("SaveAndLoad(other): %v", err)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/server/app"
 	"github.com/rulego/rulego/server/config"
 	"github.com/rulego/rulego/server/model"
@@ -130,5 +131,42 @@ func TestAuthWithRuleWrite_RecordsOperatePermission(t *testing.T) {
 		if got := metadataValue(exchange, ruleOperateMetaKey); got != tc.want {
 			t.Errorf("ruleOperateMetaKey = %q, want %q", got, tc.want)
 		}
+	}
+}
+
+type stubAuth struct{}
+
+func (stubAuth) Authenticate(string) (*model.UserContext, error) {
+	return &model.UserContext{Username: "tenant-1", Attrs: map[string]string{"userId": "user-1"}}, nil
+}
+
+func TestChatLimiterKeyFromAuthenticator(t *testing.T) {
+	container := app.NewContainer()
+	_ = container.Register(services.KeyAuthenticator, services.Authenticator(stubAuth{}))
+	_ = container.Register(services.KeyChatLimiterKey, services.ChatLimiterKeyFunc(func(user *model.UserContext) string {
+		if user != nil {
+			return user.Attrs["userId"]
+		}
+		return ""
+	}))
+	cfg := config.DefaultConfig()
+	cfg.RequireAuth = true
+	srv := NewServer(container, &cfg, types.DefaultLogger())
+	exchange := newTestExchange(t)
+	exchange.In.Headers().Set("Authorization", "Bearer token")
+	if !srv.authWithPermission(services.ResourceRule, "execute")(nil, exchange) {
+		t.Fatalf("auth should pass, status=%d", outStatus(exchange))
+	}
+	if got := metadataValue(exchange, chatLimiterKeyMetaKey); got != "user-1" {
+		t.Fatalf("chat limiter key = %q, want user-1", got)
+	}
+	if got := chatLimiterKeyOf(exchange); got != "user-1" {
+		t.Fatalf("chatLimiterKeyOf = %q, want user-1", got)
+	}
+
+	plain := newTestExchange(t)
+	plain.In.GetMsg().Metadata.PutValue("username", "tenant-1")
+	if got := chatLimiterKeyOf(plain); got != "tenant-1" {
+		t.Fatalf("fallback key = %q, want tenant-1", got)
 	}
 }

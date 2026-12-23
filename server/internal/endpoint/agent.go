@@ -49,7 +49,7 @@ type assistantRuleReloader interface {
 func (s *Server) registerAIRoutes(ep endpointApi.HttpEndpoint) {
 	base := s.apiBasePath()
 
-	ep.GET(endpoint.NewRouter().From(base + "/system/agents/:id/prompt").Process(s.authWithPermission("config", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/system/agents/:id/prompt").Process(s.authWithPermission(constants.ResourceConfig, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		agentID, err := assistantIDFromExchange(exchange)
 		if err != nil {
 			writeBadRequest(exchange, err)
@@ -72,7 +72,7 @@ func (s *Server) registerAIRoutes(ep endpointApi.HttpEndpoint) {
 		return true
 	}).End())
 
-	ep.POST(endpoint.NewRouter().From(base + "/system/agents/:id/prompt").Process(s.authWithPermission("config", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/system/agents/:id/prompt").Process(s.authWithPermission(constants.ResourceConfig, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		admin, ok := getService[services.RuleAdminService](s, exchange, services.KeyRuleManager)
 		if !ok {
 			return false
@@ -112,7 +112,7 @@ func (s *Server) registerAIRoutes(ep endpointApi.HttpEndpoint) {
 		return true
 	}).End())
 
-	ep.GET(endpoint.NewRouter().From(base + "/system/agents/:id/model").Process(s.authWithPermission("config", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(base + "/system/agents/:id/model").Process(s.authWithPermission(constants.ResourceConfig, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		agentID, err := assistantIDFromExchange(exchange)
 		if err != nil {
 			writeBadRequest(exchange, err)
@@ -135,7 +135,7 @@ func (s *Server) registerAIRoutes(ep endpointApi.HttpEndpoint) {
 		return true
 	}).End())
 
-	ep.POST(endpoint.NewRouter().From(base + "/system/agents/:id/model").Process(s.authWithPermission("config", "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.POST(endpoint.NewRouter().From(base + "/system/agents/:id/model").Process(s.authWithPermission(constants.ResourceConfig, "write")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		admin, ok := getService[services.RuleAdminService](s, exchange, services.KeyRuleManager)
 		if !ok {
 			return false

@@ -308,7 +308,7 @@ func (m *Module) updateInstances(username, chainId string, online onlinePolicy, 
 		return err
 	}
 	running := m.runningInstanceKeys(ue, chainId, instances)
-	if failed := ue.ReconcileInstances(chainId, b, changedKeys(before, instances)); len(failed) > 0 {
+	if failed := reconcileInstances(ue, chainId, b, changedKeys(before, instances)); len(failed) > 0 {
 		revertFailed(instances, before, running, failed)
 		model.SetInstances(&def, instances)
 		if _, err := m.saveChainDef(ue, username, chainId, &def); err != nil {
@@ -363,7 +363,23 @@ func (m *Module) refreshInstances(ue services.UserEngine, chainId string, def []
 	for _, inst := range instances {
 		reload[inst.Key] = true
 	}
-	return instanceError(ue.ReconcileInstances(chainId, def, reload))
+	return instanceError(reconcileInstances(ue, chainId, def, reload))
+}
+
+func reconcileInstances(ue services.UserEngine, chainId string, def []byte, reload map[string]bool) map[string]error {
+	ie, ok := ue.(services.InstanceUserEngine)
+	if !ok {
+		return map[string]error{chainId: errors.New("rule engine does not support instances")}
+	}
+	return ie.ReconcileInstances(chainId, def, reload)
+}
+
+func stopChain(ue services.UserEngine, chainId string) {
+	if ie, ok := ue.(services.InstanceUserEngine); ok {
+		ie.StopChain(chainId)
+		return
+	}
+	ue.Pool().Del(chainId)
 }
 
 // storedChainInstanced 存储里的链是否带实例

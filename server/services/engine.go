@@ -12,16 +12,21 @@ type UserEngine interface {
 	RuleConfig() types.Config
 	RuleStore() store.RuleStore
 	GetEngine(chainId string) (types.RuleEngine, bool)
-	// ReconcileInstances 让链的运行态与定义对齐：链在线时以关闭端点的默认执行器常驻池里，
+	SetMainChainId(chainId string) error
+	Username() string
+	SaveSetting(key, value string) error
+	GetSetting(key string) string
+}
+
+// InstanceUserEngine 实例能力的可选扩展接口。实现方支持多实例时同时实现本接口，
+// 调用方按类型断言使用，避免给 UserEngine 增加方法破坏外部实现。
+type InstanceUserEngine interface {
+	// ReconcileInstances 对齐链的运行态：链在线时以关闭端点的默认执行器常驻池里，
 	// 未下线且 enabled 的实例运行，其余移出池；reload 里的实例若在运行则重建。
 	// 返回部署失败的实例
 	ReconcileInstances(chainId string, def []byte, reload map[string]bool) map[string]error
 	// StopChain 把链本身与它的全部实例移出引擎池
 	StopChain(chainId string)
-	SetMainChainId(chainId string) error
-	Username() string
-	SaveSetting(key, value string) error
-	GetSetting(key string) string
 }
 
 // EngineManager 多租户引擎管理器接口

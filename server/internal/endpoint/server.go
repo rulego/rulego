@@ -43,6 +43,7 @@ type Server struct {
 	container       *app.Container
 	config          *config.Config
 	logger          types.Logger
+	chatLimiterKey  services.ChatLimiterKeyFunc
 	systemRulegoCfg types.Config
 	systemNodePool  *node_pool.NodePool
 }
@@ -56,10 +57,15 @@ func NewServer(container *app.Container, cfg *config.Config, logger types.Logger
 	configureLoginLimiter(cfg.LoginMaxAttempts, cfg.LoginWindowSeconds)
 	configureChatLimiter(cfg.ChatMaxRequests, cfg.ChatWindowSeconds)
 
+	var chatKey services.ChatLimiterKeyFunc
+	if fn, err := app.GetAs[services.ChatLimiterKeyFunc](container, services.KeyChatLimiterKey); err == nil {
+		chatKey = fn
+	}
 	return &Server{
 		container:       container,
 		config:          cfg,
 		logger:          logger,
+		chatLimiterKey:  chatKey,
 		systemRulegoCfg: systemRulegoCfg,
 		systemNodePool:  systemNodePool,
 	}

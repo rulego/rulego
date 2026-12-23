@@ -14,15 +14,14 @@ var (
 	version    = flag.Bool("v", false, "显示版本")
 )
 
-// BuildTime 由发布流水线经 -ldflags -X 注入；版本号取 constants.ServerVersion，
-// 同样支持 -ldflags -X 注入，本地构建显示默认值
+// BuildTime 由发布流水线经 -ldflags -X 注入
 var BuildTime = "unknown"
 
 func main() {
 	flag.Parse()
 
 	if *version {
-		fmt.Printf("rulego-server %s (built %s)\n", constants.ServerVersion, BuildTime)
+		fmt.Printf("rulego-server %s (built %s)\n", constants.CurrentVersion(), BuildTime)
 		return
 	}
 

@@ -8,12 +8,13 @@ import (
 	"github.com/rulego/rulego/builtin/processor"
 	"github.com/rulego/rulego/endpoint"
 	"github.com/rulego/rulego/server/app"
+	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/server/internal/registry"
 	"github.com/rulego/rulego/server/services"
 )
 
 func (s *Server) registerComponentRoutes(ep endpointApi.HttpEndpoint) {
-	ep.GET(endpoint.NewRouter().From(s.apiBasePath() + "/components").Process(s.authWithPermission("component", "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
+	ep.GET(endpoint.NewRouter().From(s.apiBasePath() + "/components").Process(s.authWithPermission(constants.ResourceComponent, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		username := metadataUsername(exchange)
 
 		var nodeForms []types.ComponentForm

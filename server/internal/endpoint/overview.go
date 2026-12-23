@@ -163,7 +163,7 @@ func (s *Server) registerOverviewRoutes(ep endpointApi.HttpEndpoint) {
 	// 不返回 goVersion：该接口只认证不鉴权，Go 版本是运行时指纹，可据 CVE 查攻击面。
 	ep.GET(endpoint.NewRouter().From(base + "/version").Process(s.authProcess()).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		writeJSON(exchange, map[string]interface{}{
-			"version":    constants.ServerVersion,
+			"version":    constants.CurrentVersion(),
 			"apiVersion": apiVersion,
 			"startTime":  startTime.Unix(),
 		})
@@ -175,7 +175,7 @@ func (s *Server) registerOverviewRoutes(ep endpointApi.HttpEndpoint) {
 	ep.GET(endpoint.NewRouter().From(base + "/ping").Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		writeJSON(exchange, map[string]interface{}{
 			"pong":    true,
-			"version": constants.ServerVersion,
+			"version": constants.CurrentVersion(),
 		})
 		return true
 	}).End())

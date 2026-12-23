@@ -12,10 +12,16 @@ import (
 	"github.com/rulego/rulego/server/internal/constants"
 )
 
+// lookupService 从容器获取服务，不写响应，供需要自行处理服务缺失的场景
+func lookupService[T any](s *Server, name string) (T, bool) {
+	svc, err := app.GetAs[T](s.container, name)
+	return svc, err == nil
+}
+
 // getService 从容器获取服务，失败时写入 500 错误响应（不暴露内部细节）
 func getService[T any](s *Server, exchange *endpointApi.Exchange, name string) (T, bool) {
-	svc, err := app.GetAs[T](s.container, name)
-	if err != nil {
+	svc, ok := lookupService[T](s, name)
+	if !ok {
 		exchange.Out.SetStatusCode(http.StatusInternalServerError)
 		exchange.Out.SetBody([]byte(`{"error":"internal server error"}`))
 		return svc, false
@@ -130,4 +136,12 @@ func metadataUsername(exchange *endpointApi.Exchange) string {
 // metadataValue 从 exchange 获取指定 key 的元数据值
 func metadataValue(exchange *endpointApi.Exchange, key string) string {
 	return exchange.In.GetMsg().Metadata.GetValue(key)
+}
+
+// chatLimiterKeyOf 返回聊天限流键：优先认证阶段解析的自定义键，回退用户名
+func chatLimiterKeyOf(exchange *endpointApi.Exchange) string {
+	if key := metadataValue(exchange, chatLimiterKeyMetaKey); key != "" {
+		return key
+	}
+	return metadataUsername(exchange)
 }

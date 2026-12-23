@@ -71,7 +71,7 @@ jobs:
           cd server/cmd/server
           BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           # 版本注入：API /api/v1/version 与二进制 -v 都读这两处
-          LDFLAGS="-s -w -extldflags '-static' -X github.com/rulego/rulego/server/internal/constants.ServerVersion=${VERSION} -X main.BuildTime=${BUILD_TIME}"
+          LDFLAGS="-s -w -extldflags '-static' -X github.com/rulego/rulego/server/internal/constants.BuildVersion=${VERSION} -X main.BuildTime=${BUILD_TIME}"
           CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -tags "with_all" -v -o rulego-server-all-linux-amd64
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -tags "with_all" -v -o rulego-server-all-windows-amd64.exe
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -tags "with_all" -v -o rulego-server-all-macos-amd64

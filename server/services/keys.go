@@ -23,4 +23,5 @@ const (
 	KeyAuthorizer          = "module.user.authorizer"
 	KeySkillService        = "module.skill.service"
 	KeyIoTPointService     = "module.iotpoint.service"
+	KeyChatLimiterKey      = "core.chat_limiter_key"
 )
