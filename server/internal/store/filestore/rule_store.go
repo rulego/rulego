@@ -346,7 +346,7 @@ func (d *RuleStore) getCategory(chainId string) string {
 	d.RLock()
 	defer d.RUnlock()
 	if meta, ok := d.index.Rules[chainId]; ok {
-		return meta.Category
+		return strings.TrimSpace(meta.Category)
 	}
 	return ""
 }
@@ -503,8 +503,8 @@ type diskChainFile struct {
 }
 
 // collectDiskChains 递归收集当前用户规则链目录下的 DSL 文件（只列目录不读文件内容）。
-// 同 id 多副本（改分类保存未清理旧位置的历史遗留）时保留 mtime 新的，
-// 旧副本作为 stale 返回，由对账清除。
+// 同 id 多副本（改分类保存未清理旧位置的历史遗留）时只留一份，去留见 resolveDuplicate，
+// 其余作为 stale 返回，由对账清除。
 func (d *RuleStore) collectDiskChains() (map[string]diskChainFile, []diskChainFile) {
 	out := make(map[string]diskChainFile)
 	var stale []diskChainFile
@@ -538,12 +538,9 @@ func (d *RuleStore) collectDiskChains() (map[string]diskChainFile, []diskChainFi
 				folderCategory: folderCategory,
 			}
 			if prev, ok := out[id]; ok {
-				if file.mtime >= prev.mtime {
-					out[id] = file
-					stale = append(stale, prev)
-				} else {
-					stale = append(stale, file)
-				}
+				keep, drop := d.resolveDuplicate(id, prev, file)
+				out[id] = keep
+				stale = append(stale, drop)
 			} else {
 				out[id] = file
 			}
@@ -551,6 +548,48 @@ func (d *RuleStore) collectDiskChains() (map[string]diskChainFile, []diskChainFi
 	}
 	walk(d.ruleBasePath(), "")
 	return out, stale
+}
+
+// mtimeTieWindow 同 id 两个副本的 mtime 差在此之内视为同时写入，不按 mtime 分新旧。
+// 落盘文件的 mtime 取自内核的粗粒度时钟（按节拍走，HZ=250 时 4ms 一跳），而手工落盘
+// 的文件（scp -p、touch、编辑器保存）带着用户态的高精度时间：同一节拍内刚保存的文件
+// mtime 可能比旧副本还小，照 mtime 分会把新文件当旧副本删掉。
+// 常见内核配置里最粗的节拍是 10ms（HZ=100），取 5 倍余量。
+const mtimeTieWindow = 50 * time.Millisecond
+
+// resolveDuplicate 同 id 的两个副本留一个，返回保留项与待清理项。
+// mtime 差超出 mtimeTieWindow 的以 mtime 为准；几乎同时写入时看索引分类——
+// 位置与索引分类一致的是 Save 的落点，留它。索引帮不上（无条目、两个副本都不在
+// 索引位置）或 mtime 完全相同时，后遍历到的留下，与收敛逻辑引入以来的行为一致。
+func (d *RuleStore) resolveDuplicate(id string, a, b diskChainFile) (keep, stale diskChainFile) {
+	byMtime := func() (diskChainFile, diskChainFile) {
+		if b.mtime >= a.mtime {
+			return b, a
+		}
+		return a, b
+	}
+	diff := a.mtime - b.mtime
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > int64(mtimeTieWindow) {
+		return byMtime()
+	}
+	d.RLock()
+	meta, indexed := d.index.Rules[id]
+	d.RUnlock()
+	if indexed {
+		// 索引里的分类归一成目录名口径：落盘路径是 trim 过的，老索引可能带着首尾空格
+		category := strings.TrimSpace(meta.Category)
+		aMatch, bMatch := a.folderCategory == category, b.folderCategory == category
+		if aMatch != bMatch {
+			if aMatch {
+				return a, b
+			}
+			return b, a
+		}
+	}
+	return byMtime()
 }
 
 // reconcileIndex 磁盘对账：同步绕过 API 的文件变更——新增（手动上传）、删除、
@@ -638,7 +677,7 @@ func (d *RuleStore) createIndex(ruleChain types.RuleChain, mtime int64) {
 		Root:              ruleChain.RuleChain.Root,
 		Disabled:          ruleChain.RuleChain.Disabled,
 		UpdateTime:        str.ToString(updateTime),
-		Category:          str.ToString(category),
+		Category:          strings.TrimSpace(str.ToString(category)),
 		Description:       str.ToString(description),
 		Message:           str.ToString(message),
 		FirstEndpointType: firstEndpointType,

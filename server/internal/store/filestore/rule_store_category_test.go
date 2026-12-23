@@ -252,3 +252,88 @@ func TestCategory_UnsafeCategoryRejected(t *testing.T) {
 		t.Error("Get with unsafe category should fail")
 	}
 }
+
+// 同 id 两副本的去留：mtime 差在一个节拍窗口内不可信（内核粗粒度时钟 vs 手工落盘的
+// 高精度时间），留位置与索引分类一致的那个；窗口外按 mtime；索引帮不上时退回 mtime
+func TestResolveDuplicate(t *testing.T) {
+	store := newTestRuleStore(t, "tie")
+	stamp := time.Now().UnixNano()
+	root := diskChainFile{id: "c9", path: "c9.json", mtime: stamp}
+	// 刚保存的文件：内核粗粒度时钟，同一节拍内比旧副本还小
+	iot := diskChainFile{id: "c9", path: "iot/c9.json", folderCategory: "iot", mtime: stamp - int64(time.Millisecond)}
+
+	keep, stale := store.resolveDuplicate("c9", root, iot)
+	if keep.path != root.path || stale.path != iot.path {
+		t.Errorf("no index: keep=%s stale=%s, want by mtime", keep.path, stale.path)
+	}
+
+	store.Lock()
+	store.index.Rules["c9"] = RuleMeta{ID: "c9", Category: "iot"}
+	store.Unlock()
+	keep, stale = store.resolveDuplicate("c9", root, iot)
+	if keep.path != iot.path || stale.path != root.path {
+		t.Errorf("indexed category: keep=%s stale=%s, want iot kept", keep.path, stale.path)
+	}
+	if keep, _ = store.resolveDuplicate("c9", iot, root); keep.path != iot.path {
+		t.Errorf("argument order changed the result: keep=%s", keep.path)
+	}
+
+	// 索引是 iot，两个副本都不在 iot：退回 mtime
+	other := diskChainFile{id: "c9", path: "b/c9.json", folderCategory: "b", mtime: stamp - int64(time.Millisecond)}
+	if keep, _ = store.resolveDuplicate("c9", root, other); keep.path != root.path {
+		t.Errorf("index not applicable: keep=%s, want by mtime", keep.path)
+	}
+	// mtime 完全相同：后遍历到的留下
+	same := diskChainFile{id: "c9", path: "b/c9.json", folderCategory: "b", mtime: stamp}
+	if keep, _ = store.resolveDuplicate("c9", root, same); keep.path != same.path {
+		t.Errorf("exact tie: keep=%s, want the later walked", keep.path)
+	}
+
+	// mtime 差远超窗口：索引不参与，mtime 新的留下
+	old := diskChainFile{id: "c9", path: "iot/c9.json", folderCategory: "iot", mtime: stamp - int64(2*time.Hour)}
+	if keep, _ = store.resolveDuplicate("c9", root, old); keep.path != root.path {
+		t.Errorf("beyond window: keep=%s, want newer mtime", keep.path)
+	}
+	if keep, _ = store.resolveDuplicate("c9", old, root); keep.path != root.path {
+		t.Errorf("beyond window, reversed: keep=%s, want newer mtime", keep.path)
+	}
+}
+
+// 分类带首尾空格：落盘路径、索引、读取按 trim 后的目录名对齐。
+// 索引若存了带空格的原值，按索引分类拼出的路径找不到文件，平局裁决也对不上目录
+func TestCategory_WhitespaceTrimmed(t *testing.T) {
+	store := newTestRuleStore(t, "ws")
+	if err := store.Save("ws", "c10", dslOf("c10", "链10", " iot ")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(store.ruleBasePath(), "iot", "c10.json")); err != nil {
+		t.Fatalf("file should be in trimmed dir iot: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(store.ruleBasePath(), " iot ", "c10.json")); !os.IsNotExist(err) {
+		t.Errorf("untrimmed dir should not exist, stat err=%v", err)
+	}
+	if got := listCategory(t, store, "ws", "c10"); got != "iot" {
+		t.Errorf("list category = %q, want iot", got)
+	}
+	if _, err := store.Get("ws", "c10"); err != nil {
+		t.Errorf("Get after save with padded category: %v", err)
+	}
+	// 同分类再保存不得误判成改分类
+	if err := store.Save("ws", "c10", dslOf("c10", "链10", "iot")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get("ws", "c10"); err != nil {
+		t.Errorf("Get after same-category save: %v", err)
+	}
+
+	// 老索引里的分类带空格：裁决时按 trim 后比较
+	store.Lock()
+	store.index.Rules["c9"] = RuleMeta{ID: "c9", Category: " iot "}
+	store.Unlock()
+	stamp := time.Now().UnixNano()
+	root := diskChainFile{id: "c9", path: "c9.json", mtime: stamp}
+	iot := diskChainFile{id: "c9", path: "iot/c9.json", folderCategory: "iot", mtime: stamp - int64(time.Millisecond)}
+	if keep, _ := store.resolveDuplicate("c9", root, iot); keep.path != iot.path {
+		t.Errorf("padded index category: keep=%s, want iot", keep.path)
+	}
+}
