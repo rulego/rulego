@@ -412,7 +412,7 @@ llm_api_key = ${OPENAI_API_KEY}
 llm_model = gpt-4
 ```
 
-Multi-instance deployments (cross-replica dedup and single-active endpoints) are enabled by the embedding host injecting a distributed `Locker` programmatically — standalone file-storage deployments are single-instance by design. See [Distributed Deployment](https://rulego.cc/en/pages/rulego-server-distributed/).
+Multi-instance deployments (cross-replica dedup and single-active endpoints) are enabled by the embedding host injecting a distributed `Locker` programmatically — standalone file-storage deployments are single-instance by design. See [Distributed Deployment](https://rulego.cc/en/pages/rulego-server-distributed/). Debug data (node debug logs and the `/logs/ws` live stream) follows the same model through the optional `store.DebugDataStoreProvider` / `store.DebugDataBus` extensions — see [Embedded Mode](docs/embedded.md).
 
 ## Managing Rule Chains via Natural Language (MCP)
 

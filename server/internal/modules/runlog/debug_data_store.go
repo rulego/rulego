@@ -4,6 +4,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/rulego/rulego/server/store"
 )
 
 // 调试条目来源：instance=实例运行（引擎 id=链id@键），try=临时试跑（一次性引擎
@@ -27,106 +29,82 @@ func DebugSourceOf(chainId string) (source, instanceKey string) {
 	return DebugSourceChain, ""
 }
 
-// DebugDataStore 基于内存的调试数据存储
-// 每个节点保留固定条数，最旧的数据会被自动删除
-type DebugDataStore struct {
-	// chainData 规则链ID -> 节点调试数据
-	chainData map[string]*nodeDebugData
-	// maxSize 每个节点允许的最大数量
+// DebugDataService 调试数据服务：在 store.DebugDataStore 之上做排序、分页、聚合，
+// 实时事件经 store.DebugDataBus 分发。DefaultDebugDataStore 即本类型。
+type DebugDataService struct {
+	backend store.DebugDataStore
+	bus     store.DebugDataBus
 	maxSize int
-	mu      sync.RWMutex
 }
 
-// NewDebugDataStore 创建调试数据存储
-func NewDebugDataStore(maxSize int) *DebugDataStore {
+// newDebugDataService backend 未实现 store.DebugDataBus 时，实时推送只在进程内生效。
+func newDebugDataService(backend store.DebugDataStore, maxSize int) *DebugDataService {
 	if maxSize <= 0 {
 		maxSize = 60
 	}
-	return &DebugDataStore{
-		chainData: make(map[string]*nodeDebugData),
-		maxSize:   maxSize,
+	bus, ok := backend.(store.DebugDataBus)
+	if !ok {
+		bus = newLocalDebugBus()
 	}
+	return &DebugDataService{backend: backend, bus: bus, maxSize: maxSize}
 }
 
-// Add 添加调试数据（按 username+chainId 隔离，不同用户同名链互不可见）
-func (s *DebugDataStore) Add(username, chainId, nodeId string, data map[string]interface{}) {
-	key := debugKey(username, chainId)
-	s.mu.Lock()
-	nodes, ok := s.chainData[key]
-	if !ok {
-		nodes = newNodeDebugData(s.maxSize)
-		s.chainData[key] = nodes
-	}
-	s.mu.Unlock()
-	nodes.Add(nodeId, data)
+// Add 存一条调试事件（按 username+chainId 隔离，不同用户同名链互不可见）
+func (s *DebugDataService) Add(username, chainId, nodeId string, data map[string]interface{}) {
+	s.backend.Add(username, chainId, nodeId, data, s.maxSize)
 }
 
-// GetPage 获取指定节点的调试数据（分页）
-func (s *DebugDataStore) GetPage(username, chainId, nodeId string, page, size int) map[string]interface{} {
-	s.mu.RLock()
-	nodes, ok := s.chainData[debugKey(username, chainId)]
-	s.mu.RUnlock()
-	if !ok {
-		return emptyPage(page, size)
-	}
-	return nodes.GetPage(nodeId, page, size)
+// Publish 向 WebSocket 客户端分发调试事件
+func (s *DebugDataService) Publish(username, chainId string, data map[string]interface{}) {
+	s.bus.Publish(username, chainId, data)
+}
+
+// Subscribe 订阅一条链的实时调试事件，语义见 store.DebugDataBus
+func (s *DebugDataService) Subscribe(username, chainId string, fn func(data map[string]interface{})) func() {
+	return s.bus.Subscribe(username, chainId, fn)
 }
 
 // Clear 清空指定规则链的调试数据
-func (s *DebugDataStore) Clear(username, chainId string) {
-	s.mu.Lock()
-	delete(s.chainData, debugKey(username, chainId))
-	s.mu.Unlock()
+func (s *DebugDataService) Clear(username, chainId string) {
+	s.backend.Clear(username, chainId)
 }
 
-// instanceBucketIds 返回 base 链的实例日志桶（chainId 形如 base@键）中有数据的桶 id
-func (s *DebugDataStore) instanceBucketIds(username, base string) []string {
-	prefix := debugKey(username, base+"@")
-	ids := make([]string, 0, 4)
-	s.mu.RLock()
-	for k := range s.chainData {
-		if strings.HasPrefix(k, prefix) {
-			ids = append(ids, k[len(prefix):])
-		}
+// GetPage 获取指定节点的调试数据（ts 降序分页）
+func (s *DebugDataService) GetPage(username, chainId, nodeId string, page, size int) map[string]interface{} {
+	// 后端可能直接返回内部切片，排序前拷一份
+	items := append([]map[string]interface{}(nil), s.backend.Items(username, chainId, nodeId)...)
+	if len(items) == 0 {
+		return emptyPage(page, size)
 	}
-	s.mu.RUnlock()
-	sort.Strings(ids)
-	return ids
+	page, size = normalizePage(page, size)
+	sortByTsDesc(items)
+	return map[string]interface{}{
+		"page":  page,
+		"size":  size,
+		"total": len(items),
+		"items": pageItems(items, page, size),
+	}
 }
 
 // GetPageAggregated 聚合查询：基础链桶 + 全部实例桶（base@键）的节点日志合并，
 // 按 ts 降序分页。filterSource/filterKey 非空时过滤（"all"/空=不过滤）。
-// sources 为该节点全部数据的来源清单（不受筛选影响，供前端筛选项），label 优先
-// 实例名（names 缺省回退键名）。filterKey 只在 filterSource=instance 时生效。
-func (s *DebugDataStore) GetPageAggregated(username, base, nodeId string, page, size int, filterSource, filterKey string, names map[string]string) map[string]interface{} {
-	buckets := append([]string{base}, s.instanceBucketIds(username, base)...)
+// sources 为实例来源清单（实例桶有任意节点的数据即列入，不受筛选影响，供前端
+// 筛选项），label 优先实例名（names 缺省回退键名）。filterKey 只在
+// filterSource=instance 时生效。
+func (s *DebugDataService) GetPageAggregated(username, base, nodeId string, page, size int, filterSource, filterKey string, names map[string]string) map[string]interface{} {
 	merged := make([]map[string]interface{}, 0, 16)
-	sourceSeen := make(map[string]bool)
 	sources := make([]map[string]string, 0, 4)
-	for _, cid := range buckets {
-		lookup := cid
-		if cid != base {
-			lookup = base + "@" + cid
-		}
-		s.mu.RLock()
-		nodes, ok := s.chainData[debugKey(username, lookup)]
-		s.mu.RUnlock()
-		if !ok {
+	for _, bucket := range s.backend.Buckets(username, base) {
+		merged = append(merged, s.backend.Items(username, bucket, nodeId)...)
+		if bucket == base {
 			continue
 		}
-		merged = append(merged, nodes.Items(nodeId)...)
-		if cid != base {
-			key := cid
-			id := DebugSourceInstance + ":" + key
-			if !sourceSeen[id] {
-				sourceSeen[id] = true
-				label := key
-				if n, ok := names[key]; ok && n != "" {
-					label = n
-				}
-				sources = append(sources, map[string]string{"source": DebugSourceInstance, "key": key, "label": label})
-			}
+		key := strings.TrimPrefix(bucket, base+"@")
+		label := key
+		if n, ok := names[key]; ok && n != "" {
+			label = n
 		}
+		sources = append(sources, map[string]string{"source": DebugSourceInstance, "key": key, "label": label})
 	}
 	hasTry := false
 	for _, it := range merged {
@@ -154,35 +132,13 @@ func (s *DebugDataStore) GetPageAggregated(username, base, nodeId string, page, 
 		filtered = append(filtered, it)
 	}
 
-	sort.Slice(filtered, func(i, j int) bool {
-		tsI, _ := filtered[i]["ts"].(int64)
-		tsJ, _ := filtered[j]["ts"].(int64)
-		return tsI > tsJ
-	})
-
-	total := len(filtered)
-	if page <= 0 {
-		page = 1
-	}
-	if size <= 0 {
-		size = 20
-	}
-	start := (page - 1) * size
-	items := []interface{}{}
-	if start < total {
-		end := start + size
-		if end > total {
-			end = total
-		}
-		for _, it := range filtered[start:end] {
-			items = append(items, it)
-		}
-	}
+	sortByTsDesc(filtered)
+	page, size = normalizePage(page, size)
 	return map[string]interface{}{
 		"page":    page,
 		"size":    size,
-		"total":   total,
-		"items":   items,
+		"total":   len(filtered),
+		"items":   pageItems(filtered, page, size),
 		"sources": sources,
 	}
 }
@@ -196,85 +152,115 @@ func emptyPage(page, size int) map[string]interface{} {
 	}
 }
 
-// nodeDebugData 节点调试数据
-type nodeDebugData struct {
-	data    map[string]*fixedQueue
-	maxSize int
-	mu      sync.RWMutex
-}
-
-func newNodeDebugData(maxSize int) *nodeDebugData {
-	return &nodeDebugData{
-		data:    make(map[string]*fixedQueue),
-		maxSize: maxSize,
-	}
-}
-
-func (d *nodeDebugData) Add(nodeId string, item map[string]interface{}) {
-	d.mu.Lock()
-	q, ok := d.data[nodeId]
-	if !ok {
-		q = newFixedQueue(d.maxSize)
-		d.data[nodeId] = q
-	}
-	d.mu.Unlock()
-	q.Push(item)
-}
-
-// Items 返回节点队列的全部条目（副本切片，条目为共享 map），聚合查询用
-func (d *nodeDebugData) Items(nodeId string) []map[string]interface{} {
-	d.mu.RLock()
-	q, ok := d.data[nodeId]
-	d.mu.RUnlock()
-	if !ok {
-		return nil
-	}
-	return q.Items()
-}
-
-func (d *nodeDebugData) GetPage(nodeId string, page, size int) map[string]interface{} {
-	d.mu.RLock()
-	q, ok := d.data[nodeId]
-	d.mu.RUnlock()
-	if !ok {
-		return emptyPage(page, size)
-	}
-
-	items := q.Items()
-	// 按 ts 降序排序
-	sort.Slice(items, func(i, j int) bool {
-		tsI, _ := items[i]["ts"].(int64)
-		tsJ, _ := items[j]["ts"].(int64)
-		return tsI > tsJ
-	})
-
-	total := len(items)
+func normalizePage(page, size int) (int, int) {
 	if page <= 0 {
 		page = 1
 	}
 	if size <= 0 {
 		size = 20
 	}
+	return page, size
+}
+
+// sortByTsDesc 按 ts 降序，ts 相同保持存储顺序
+func sortByTsDesc(items []map[string]interface{}) {
+	sort.SliceStable(items, func(i, j int) bool {
+		tsI, _ := items[i]["ts"].(int64)
+		tsJ, _ := items[j]["ts"].(int64)
+		return tsI > tsJ
+	})
+}
+
+func pageItems(items []map[string]interface{}, page, size int) []interface{} {
 	start := (page - 1) * size
-	if start >= total {
-		return map[string]interface{}{
-			"page":  page,
-			"size":  size,
-			"total": total,
-			"items": []interface{}{},
-		}
+	if start >= len(items) {
+		return []interface{}{}
 	}
 	end := start + size
-	if end > total {
-		end = total
+	if end > len(items) {
+		end = len(items)
 	}
+	result := make([]interface{}, 0, end-start)
+	for _, it := range items[start:end] {
+		result = append(result, it)
+	}
+	return result
+}
 
-	return map[string]interface{}{
-		"page":  page,
-		"size":  size,
-		"total": total,
-		"items": items[start:end],
+// memoryDebugStore 进程内桶式存储：username+chainId 桶 -> nodeId 定长队列
+type memoryDebugStore struct {
+	buckets map[string]map[string]*fixedQueue
+	mu      sync.RWMutex
+}
+
+var (
+	_ store.DebugDataStore = (*memoryDebugStore)(nil)
+	_ store.DebugDataBus   = (*localDebugBus)(nil)
+)
+
+func newMemoryDebugStore() *memoryDebugStore {
+	return &memoryDebugStore{buckets: make(map[string]map[string]*fixedQueue)}
+}
+
+func (s *memoryDebugStore) Add(username, chainId, nodeId string, data map[string]interface{}, maxSize int) {
+	key := debugKey(username, chainId)
+	s.mu.Lock()
+	nodes, ok := s.buckets[key]
+	if !ok {
+		nodes = make(map[string]*fixedQueue)
+		s.buckets[key] = nodes
 	}
+	q, ok := nodes[nodeId]
+	if !ok {
+		q = newFixedQueue(maxSize)
+		nodes[nodeId] = q
+	}
+	s.mu.Unlock()
+	q.Push(data)
+}
+
+// Buckets 基础桶在前，实例桶按 base@ 前缀扫桶名后按名称排序
+func (s *memoryDebugStore) Buckets(username, base string) []string {
+	prefix := debugKey(username, base+"@")
+	var instances []string
+	s.mu.RLock()
+	_, hasBase := s.buckets[debugKey(username, base)]
+	for k := range s.buckets {
+		if strings.HasPrefix(k, prefix) {
+			instances = append(instances, k[len(prefix):])
+		}
+	}
+	s.mu.RUnlock()
+	sort.Strings(instances)
+
+	buckets := make([]string, 0, len(instances)+1)
+	if hasBase {
+		buckets = append(buckets, base)
+	}
+	for _, id := range instances {
+		buckets = append(buckets, base+"@"+id)
+	}
+	return buckets
+}
+
+func (s *memoryDebugStore) Items(username, chainId, nodeId string) []map[string]interface{} {
+	// 内层 map 的读取必须在读锁内：Add 会在写锁里往里插新节点，锁外读是并发 map 读写
+	s.mu.RLock()
+	var q *fixedQueue
+	if nodes, ok := s.buckets[debugKey(username, chainId)]; ok {
+		q = nodes[nodeId]
+	}
+	s.mu.RUnlock()
+	if q == nil {
+		return nil
+	}
+	return q.Items()
+}
+
+func (s *memoryDebugStore) Clear(username, chainId string) {
+	s.mu.Lock()
+	delete(s.buckets, debugKey(username, chainId))
+	s.mu.Unlock()
 }
 
 // fixedQueue 固定大小的队列
@@ -285,6 +271,9 @@ type fixedQueue struct {
 }
 
 func newFixedQueue(maxSize int) *fixedQueue {
+	if maxSize <= 0 {
+		maxSize = 60
+	}
 	return &fixedQueue{
 		items:   make([]map[string]interface{}, 0, maxSize),
 		maxSize: maxSize,
@@ -306,10 +295,4 @@ func (q *fixedQueue) Items() []map[string]interface{} {
 	result := make([]map[string]interface{}, len(q.items))
 	copy(result, q.items)
 	return result
-}
-
-func (q *fixedQueue) Len() int {
-	q.mu.RLock()
-	defer q.mu.RUnlock()
-	return len(q.items)
 }

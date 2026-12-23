@@ -744,7 +744,8 @@ func (m *Module) SaveBaseInfo(username, chainId string, baseInfo types.RuleChain
 		}
 		// 带实例的链：变更要重建运行中的实例才生效
 		return m.refreshInstances(ue, chainId, formatted)
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !store.IsRuleChainNotFound(err) {
+		// 其他错误不能当“链不存在”往下新建：读库瞬时失败时新建会把已有链覆盖成空链
 		return err
 	}
 	def := types.RuleChain{RuleChain: baseInfo}
@@ -850,7 +851,7 @@ func (m *Module) SaveConfiguration(username, chainId string, key string, configu
 func (m *Module) saveConfigurationToStore(ue services.UserEngine, username, chainId, key string, configuration interface{}) error {
 	stored, err := ue.RuleStore().Get(username, chainId)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if store.IsRuleChainNotFound(err) {
 			return errors.New("chain not found: " + chainId)
 		}
 		return err

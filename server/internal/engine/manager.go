@@ -742,7 +742,7 @@ func (ue *UserEngine) initRuleConfig() {
 		ue.ruleConfig.SecretKey = *ue.config.SecretKey
 	}
 
-	// OnDebug 回调：存到内存 + 推送到 WebSocket 客户端
+	// OnDebug 回调：落到调试存储 + 经总线推送到 WebSocket 客户端
 	ue.ruleConfig.OnDebug = func(chainId, flowType string, nodeId string, msg types.RuleMsg, relationType string, err error) {
 		errStr := ""
 		if err != nil {
@@ -761,13 +761,13 @@ func (ue *UserEngine) initRuleConfig() {
 			"source":       source,
 			"instanceKey":  instanceKey,
 		}
-		// 存到内存，供 REST API 查询（双击节点时使用）
+		// 存到调试存储，供 REST API 查询（双击节点时使用）
 		runlog.DefaultDebugDataStore.Add(ue.username, chainId, nodeId, logData)
 		// 推送到 WebSocket 客户端
-		runlog.SendDebugDataToClients(ue.username, chainId, logData)
+		runlog.DefaultDebugDataStore.Publish(ue.username, chainId, logData)
 		// 子规则链调试日志同步推送到调试发起的根链路，使主链路控制台可见
 		if root := msg.Metadata.GetValue(constants.ParamRootChainId); root != "" && root != chainId {
-			runlog.SendDebugDataToClients(ue.username, root, logData)
+			runlog.DefaultDebugDataStore.Publish(ue.username, root, logData)
 			// 试跑（一次性引擎，id=try-*）日志同时写入基础链桶并标 source=try：
 			// 一次性 id 无法回查，写入基础桶后双击节点的聚合查询能看到试跑历史
 			if source == runlog.DebugSourceTry {

@@ -3,10 +3,8 @@ package endpoint
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
@@ -18,6 +16,7 @@ import (
 	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/server/model"
 	"github.com/rulego/rulego/server/services"
+	"github.com/rulego/rulego/server/store"
 )
 
 // getRuleGoFunc 动态获取指定用户的规则引擎池
@@ -510,7 +509,7 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 		}
 		result, err := instSvc.ListInstancesPaged(metadataUsername(exchange), chainId, page, size, msg.Metadata.GetValue(constants.KeyKeywords))
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if store.IsRuleChainNotFound(err) {
 				exchange.Out.SetStatusCode(http.StatusNotFound)
 			} else {
 				writeInternalError(exchange, err)

@@ -65,6 +65,8 @@ func main() {
 
 `services.UserEngine`/`services.ConfigService` 保持 v1 冻结；实例能力与配置覆盖能力分别通过可选接口 `services.InstanceUserEngine`、`services.ConfigOverridesService` 提供，宿主自定义实现或 mock 不受新增方法影响。`IoTPoint` 路由由模块自身通过 `services.RouteContributor` 注册，未装配该模块时不存在点表模板路由。不含 IoT 组件的宿主可用 `bootstrap.CoreModules()` + 自选业务模块。
 
+自定义 `RuleStore` 表示「链不存在」时返回 `os.ErrNotExist` 或 `store.ErrRuleChainNotFound`，统一用 `store.IsRuleChainNotFound` 判断。`/rules/:id/base` 的新建分支与 404 映射据此区分「不存在」和「读库失败」：其他错误按失败处理，不会落一条空链覆盖已有数据。
+
 ### bridge 选项（一站式构造）
 
 | 选项 | 说明 |
@@ -110,6 +112,26 @@ store 层所有接口按第一参数 `username` 分区。嵌入模式的惯用�
 - `username` 会被拼进文件存储路径，务必校验字符集（如 `^[a-zA-Z0-9_-]+$`）防路径穿越。
 
 参考实现：gflow 的 `internal/bridge/auth.go`（GflowAuthenticator / GflowAuthorizer）。
+
+## 多副本：调试数据与实时推送
+
+调试数据（双击节点看的最近 N 条、`/logs/ws` 实时推送）默认在进程内存，副本间互不可见：轮询 LB 下页面每次查到的是不同副本的数据，WS 也只收得到所连副本执行的事件。多副本部署由宿主 StoreProvider 实现可选扩展 `store.DebugDataStoreProvider` 接管：
+
+- `store.DebugDataStore`：桶式存储原语，只负责“每个 (username, chainId, nodeId) 保留最近 `MaxNodeLogSize` 条”，排序、分页、聚合由 server 做；
+- `store.DebugDataBus`：同一个实现再带上 `Publish/Subscribe`，即可接管 WS 实时推送（如 Redis pub/sub 跨副本扇出）；不实现则实时推送仍只在进程内。
+
+```go
+type debugProvider struct {
+	store.StoreProvider       // 原有 Provider
+	debug store.DebugDataStore // 同时实现 store.DebugDataBus 的共享实现（如 Redis）
+}
+
+func (p *debugProvider) GetDebugDataStore() (store.DebugDataStore, error) {
+	return p.debug, nil
+}
+```
+
+`Subscribe` 返回的 `stop` 必须幂等，且返回后不再调用回调：server 在 `stop` 之后才关闭连接通道。回调在分发方 goroutine 内执行，不得阻塞，也不得调用 `stop`。
 
 ## 跨源策略
 

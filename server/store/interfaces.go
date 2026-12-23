@@ -3,6 +3,7 @@ package store
 
 import (
 	"errors"
+	"os"
 	"time"
 
 	"github.com/rulego/rulego/api/types"
@@ -15,11 +16,21 @@ var ErrRunLogNotFound = errors.New("run log not found")
 // ErrRuleVersionNotFound Get 未命中时返回的可识别错误（endpoint 据此映射 404）
 var ErrRuleVersionNotFound = errors.New("rule version not found")
 
+// ErrRuleChainNotFound 自定义 RuleStore 表示链不存在时返回的错误。内置文件存储
+// 返回 os.ErrNotExist，两种 server 都认，见 IsRuleChainNotFound。
+var ErrRuleChainNotFound = errors.New("rule chain not found")
+
+// IsRuleChainNotFound 判断 RuleStore 返回的错误是否表示链不存在
+func IsRuleChainNotFound(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrRuleChainNotFound)
+}
+
 // RuleStore 规则链存储接口
 type RuleStore interface {
 	// Save 保存规则链定义
 	Save(username, chainId string, def []byte) error
-	// Get 获取规则链原始 JSON 数据
+	// Get 获取规则链原始 JSON 数据。链不存在时返回 os.ErrNotExist 或
+	// ErrRuleChainNotFound：/rules/:id/base 的新建分支、404 映射都据此判断
 	Get(username, chainId string) ([]byte, error)
 	// GetAsRuleChain 获取规则链结构体
 	GetAsRuleChain(username, chainId string) (types.RuleChain, error)
@@ -123,6 +134,39 @@ type RuleVersionStore interface {
 // 宿主实现它即可接管版本存储；rule 模块做类型断言，未实现则版本功能静默关闭。
 type RuleVersionStoreProvider interface {
 	GetRuleVersionStore() (RuleVersionStore, error)
+}
+
+// DebugDataStore 调试数据存储：每个 (username, chainId, nodeId) 只保留最近 maxSize 条。
+// 排序、分页、聚合等查询语义由 server 负责，实现不管。
+// 默认是进程内存，副本间互不可见；多副本部署由宿主 StoreProvider 实现
+// DebugDataStoreProvider 注入共享实现。
+type DebugDataStore interface {
+	// Add 追加一条调试事件，超过 maxSize 丢最旧
+	Add(username, chainId, nodeId string, data map[string]interface{}, maxSize int)
+	// Buckets 返回 base 链下有数据的桶：base 自身与实例桶（base@键），桶名不重复
+	Buckets(username, base string) []string
+	// Items 返回指定桶、节点的全部条目，顺序不限（server 排序前会拷贝）
+	Items(username, chainId, nodeId string) []map[string]interface{}
+	// Clear 清空一个链桶；实例桶由 server 逐个清
+	Clear(username, chainId string)
+}
+
+// DebugDataBus 调试事件的实时分发。DebugDataStore 的实现同时实现本接口即可接管
+// WebSocket 推送（如 Redis pub/sub 跨副本扇出）；未实现时 server 用进程内总线。
+type DebugDataBus interface {
+	// Publish 向监听 (username, chainId) 的订阅者分发一条调试事件。在规则链执行
+	// 回调里调用，实现应尽快返回
+	Publish(username, chainId string, data map[string]interface{})
+	// Subscribe 订阅一条链的实时调试事件。fn 在分发方 goroutine 内调用，不得阻塞，
+	// 也不得调用返回的 stop；stop 幂等，返回后不再调用 fn
+	Subscribe(username, chainId string, fn func(data map[string]interface{})) (stop func())
+}
+
+// DebugDataStoreProvider 可选扩展接口，语义同 AuditLogStoreProvider：
+// runlog 模块对 provider 做类型断言，未实现则用进程内存，副本间调试数据互不可见。
+// 返回值不得是包着 nil 指针的非 nil 接口。
+type DebugDataStoreProvider interface {
+	GetDebugDataStore() (DebugDataStore, error)
 }
 
 // ComponentStore 组件存储接口

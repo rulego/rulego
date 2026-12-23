@@ -4,58 +4,58 @@ import (
 	"sync"
 )
 
-// 调试数据 WebSocket 客户端管理
-
-var (
-	debugClientsMu sync.RWMutex
-	debugClients   = make(map[string][]*DebugDataClient)
-)
-
 // debugKey 不同用户可能存在同名链，按 username+chainId 隔离广播与存储。
 func debugKey(username, chainId string) string {
 	return username + "\x00" + chainId
 }
 
-// DebugDataClient 调试数据客户端
-type DebugDataClient struct {
-	Username string
-	ChainId  string
-	DataCh   chan map[string]interface{}
+// localDebugBus 进程内调试事件总线，宿主未注入跨副本实现时的默认总线。
+// 订阅方就是本进程的 WebSocket 调试连接。
+type localDebugBus struct {
+	mu   sync.RWMutex
+	subs map[string][]*debugSubscriber
 }
 
-// SendDebugDataToClients 向所有监听指定规则链的客户端发送调试数据。
-// 发送必须持读锁：UnregisterDebugClient 在写锁内移除后才 close(DataCh)，
-// 若锁外发送，会与 close 竞态产生 send on closed channel panic。
-func SendDebugDataToClients(username, chainId string, data map[string]interface{}) {
-	debugClientsMu.RLock()
-	defer debugClientsMu.RUnlock()
-	for _, client := range debugClients[debugKey(username, chainId)] {
-		select {
-		case client.DataCh <- data:
-		default:
-		}
+type debugSubscriber struct {
+	fn func(data map[string]interface{})
+}
+
+func newLocalDebugBus() *localDebugBus {
+	return &localDebugBus{subs: make(map[string][]*debugSubscriber)}
+}
+
+// Publish 分发必须持读锁：stop 在写锁内移除后才返回，若锁外分发，
+// 会与订阅方 stop 后 close(channel) 竞态产生 send on closed channel panic。
+func (b *localDebugBus) Publish(username, chainId string, data map[string]interface{}) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, s := range b.subs[debugKey(username, chainId)] {
+		s.fn(data)
 	}
 }
 
-// RegisterDebugClient 注册调试数据客户端
-func RegisterDebugClient(client *DebugDataClient) {
-	debugClientsMu.Lock()
-	key := debugKey(client.Username, client.ChainId)
-	debugClients[key] = append(debugClients[key], client)
-	debugClientsMu.Unlock()
-}
+func (b *localDebugBus) Subscribe(username, chainId string, fn func(data map[string]interface{})) func() {
+	key := debugKey(username, chainId)
+	s := &debugSubscriber{fn: fn}
+	b.mu.Lock()
+	b.subs[key] = append(b.subs[key], s)
+	b.mu.Unlock()
 
-// UnregisterDebugClient 注销调试数据客户端
-func UnregisterDebugClient(client *DebugDataClient) {
-	debugClientsMu.Lock()
-	defer debugClientsMu.Unlock()
-	key := debugKey(client.Username, client.ChainId)
-	if clients, ok := debugClients[key]; ok {
-		for i, c := range clients {
-			if c == client {
-				debugClients[key] = append(clients[:i], clients[i+1:]...)
-				break
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			subs := b.subs[key]
+			for i, cur := range subs {
+				if cur == s {
+					b.subs[key] = append(subs[:i], subs[i+1:]...)
+					break
+				}
 			}
-		}
+			if len(b.subs[key]) == 0 {
+				delete(b.subs, key)
+			}
+		})
 	}
 }

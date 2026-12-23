@@ -59,20 +59,22 @@ func (s *Server) NewWebsocketEndpoint(restEp endpointApi.HttpEndpoint) (endpoint
 				username = userCtx.Username
 			}
 
-			client := &runlog.DebugDataClient{
-				Username: username,
-				ChainId:  chainId,
-				DataCh:   make(chan map[string]interface{}, 100),
+			// 慢连接不拖住分发方：缓冲满了直接丢帧
+			dataCh := make(chan map[string]interface{}, 100)
+			stop := runlog.DefaultDebugDataStore.Subscribe(username, chainId, func(data map[string]interface{}) {
+				select {
+				case dataCh <- data:
+				default:
+				}
+			})
+			// 同 clientId 重连：先注销旧连接，否则旧订阅永久滞留（泄漏+死通道）
+			if old := registry.replace(clientId, dataCh, stop, exchange); old != nil {
+				old.stop()
+				close(old.dataCh)
 			}
-			// 同 clientId 重连：先注销旧客户端，否则永久滞留广播列表（泄漏+死通道）
-			if old := registry.replace(clientId, client, exchange); old != nil {
-				runlog.UnregisterDebugClient(old)
-				close(old.DataCh)
-			}
-			runlog.RegisterDebugClient(client)
 
 			go func() {
-				for data := range client.DataCh {
+				for data := range dataCh {
 					b, err := json.Marshal(data)
 					if err != nil {
 						continue
@@ -87,12 +89,11 @@ func (s *Server) NewWebsocketEndpoint(restEp endpointApi.HttpEndpoint) (endpoint
 		case endpointApi.EventDisconnect:
 			exchange := params[0].(*endpointApi.Exchange)
 			clientId := exchange.In.GetParam(constants.KeyClientId)
-			client, ok := registry.remove(clientId, exchange)
+			entry, ok := registry.remove(clientId, exchange)
 			if ok {
-				// close 必须在 Unregister 之后：发送方持读锁发送，写锁移除完成后
-				// 不再有并发发送者，close 才安全
-				runlog.UnregisterDebugClient(client)
-				close(client.DataCh)
+				// 先 stop 再 close：stop 返回后不再有分发回调，close 才安全
+				entry.stop()
+				close(entry.dataCh)
 			}
 		}
 	})
@@ -137,7 +138,8 @@ type wsClientRegistry struct {
 }
 
 type wsClientEntry struct {
-	client   *runlog.DebugDataClient
+	dataCh   chan map[string]interface{}
+	stop     func()
 	exchange *endpointApi.Exchange
 }
 
@@ -145,20 +147,20 @@ func newWsClientRegistry() *wsClientRegistry {
 	return &wsClientRegistry{entries: make(map[string]*wsClientEntry)}
 }
 
-// replace 登记新客户端并返回被顶替的旧客户端（无则 nil），调用方负责注销旧客户端
-func (r *wsClientRegistry) replace(clientId string, client *runlog.DebugDataClient, exchange *endpointApi.Exchange) *runlog.DebugDataClient {
+// replace 登记新连接并返回被顶替的旧连接（无则 nil），调用方负责停掉旧订阅
+func (r *wsClientRegistry) replace(clientId string, dataCh chan map[string]interface{}, stop func(), exchange *endpointApi.Exchange) *wsClientEntry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var old *runlog.DebugDataClient
+	var old *wsClientEntry
 	if e, ok := r.entries[clientId]; ok {
-		old = e.client
+		old = e
 	}
-	r.entries[clientId] = &wsClientEntry{client: client, exchange: exchange}
+	r.entries[clientId] = &wsClientEntry{dataCh: dataCh, stop: stop, exchange: exchange}
 	return old
 }
 
-// remove 注销客户端，仅当登记的 exchange 与断开事件的一致时生效（防迟到断开误杀重连）
-func (r *wsClientRegistry) remove(clientId string, exchange *endpointApi.Exchange) (*runlog.DebugDataClient, bool) {
+// remove 注销连接，仅当登记的 exchange 与断开事件的一致时生效（防迟到断开误杀重连）
+func (r *wsClientRegistry) remove(clientId string, exchange *endpointApi.Exchange) (*wsClientEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, ok := r.entries[clientId]
@@ -166,5 +168,5 @@ func (r *wsClientRegistry) remove(clientId string, exchange *endpointApi.Exchang
 		return nil, false
 	}
 	delete(r.entries, clientId)
-	return e.client, true
+	return e, true
 }

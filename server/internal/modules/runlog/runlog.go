@@ -23,7 +23,7 @@ const (
 
 // Module runlog 模块：注册运行日志服务与调试数据服务。
 // 运行日志的写入路径——引擎 OnRuleChainCompleted 回调经 RunLogService 落库；
-// 调试数据（双击节点查看）走内存 + WebSocket 推送，不经本模块的持久化。
+// 调试数据（双击节点查看）走 store.DebugDataStore + WebSocket 推送，不经本模块的持久化。
 type Module struct {
 	cfg    *config.Config
 	logger types.Logger
@@ -41,17 +41,12 @@ func (m *Module) Init(ctx *app.ModuleContext) error {
 	m.cfg = ctx.Config
 	m.logger = ctx.Logger
 
-	// 调试数据每节点缓存上限，配置缺省回退 60
-	maxSize := m.cfg.MaxNodeLogSize
-	if maxSize <= 0 {
-		maxSize = 60
-	}
-	DefaultDebugDataStore = NewDebugDataStore(maxSize)
-
 	storeProvider, err := app.GetAs[store.StoreProvider](ctx.Container, "store.provider")
 	if err != nil {
 		return err
 	}
+	// 调试数据每节点缓存上限，配置缺省回退 60
+	DefaultDebugDataStore = newDebugDataService(m.debugBackend(storeProvider), m.cfg.MaxNodeLogSize)
 	var isChain func(username, chainID string) bool
 	if mgr, err := app.GetAs[services.EngineManager](ctx.Container, services.KeyEngineManager); err == nil {
 		isChain = func(username, chainID string) bool {
@@ -83,6 +78,25 @@ func (m *Module) Stop(_ context.Context) error {
 	return nil
 }
 
+// debugBackend 宿主 StoreProvider 实现了 store.DebugDataStoreProvider 就用它的
+// （多副本共享），否则回退进程内存。
+func (m *Module) debugBackend(provider store.StoreProvider) store.DebugDataStore {
+	p, ok := provider.(store.DebugDataStoreProvider)
+	if !ok {
+		return newMemoryDebugStore()
+	}
+	backend, err := p.GetDebugDataStore()
+	if err != nil {
+		m.logger.Errorf("init debug data store error: %s", err.Error())
+		return newMemoryDebugStore()
+	}
+	if backend == nil {
+		m.logger.Errorf("debug data store provider returned nil, fallback to memory")
+		return newMemoryDebugStore()
+	}
+	return backend
+}
+
 func (m *Module) initDefaultService(storeProvider store.StoreProvider, isChain func(username, chainID string) bool) {
 	s, err := storeProvider.GetRunLogStore()
 	if err != nil {
@@ -111,8 +125,9 @@ func (m *Module) initDefaultService(storeProvider store.StoreProvider, isChain f
 
 var defaultRunLogService services.RunLogService
 
-// DefaultDebugDataStore 调试数据内存存储（节点双击查看 + WebSocket 推送的来源）
-var DefaultDebugDataStore = NewDebugDataStore(0)
+// DefaultDebugDataStore 调试数据服务（节点双击查看 + WebSocket 推送的来源）。
+// Module.Init 按宿主注入替换后端，默认进程内存。
+var DefaultDebugDataStore = newDebugDataService(newMemoryDebugStore(), 0)
 
 // runLogMsgSummaryMax 消息摘要（msgData）的最大字节数；完整内容在 detail 级的 Logs 里
 const runLogMsgSummaryMax = 512
