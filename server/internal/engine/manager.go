@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -47,8 +48,11 @@ type UserEngine struct {
 	workerPool   *rulegopool.WorkerPool
 	// 系统注入节点 id（share_http_server 主端点），热更重建跳过
 	systemNodeId string
-	// debugSources 缓存链 id 的来源判定（含 @ 的历史链 id 与实例 id 消歧）
-	debugSources sync.Map
+	// debugSources 缓存链 id 的来源判定；试跑 id 每次不同，需设上限
+	debugSourcesMu sync.Mutex
+	debugSources   map[string]debugSourcePair
+	// runLogSvc 缓存按需解析的 RunLogService；nil 表示尚未解析或服务未注册
+	runLogSvc atomic.Pointer[services.RunLogService]
 }
 
 // Manager 管理多租户用户引擎池
@@ -98,27 +102,29 @@ type debugSourcePair struct {
 	instanceKey string
 }
 
+const debugSourceCacheMax = 1024
+
 // debugSourceOf 判定调试事件来源；@/try- 形态的 id 若在存储中确有同名链则按普通链处理
 func debugSourceOf(ue *UserEngine, chainId string) (string, string) {
 	source, instanceKey := runlog.DebugSourceOf(chainId)
 	if source == runlog.DebugSourceChain {
 		return source, instanceKey
 	}
-	// 试跑引擎 id 每次不同，不缓存，避免缓存无限增长
-	if source == runlog.DebugSourceTry {
-		if _, err := ue.RuleStore().Get(ue.username, chainId); err == nil {
-			return runlog.DebugSourceChain, ""
-		}
-		return source, instanceKey
-	}
-	if v, ok := ue.debugSources.Load(chainId); ok {
-		pair := v.(debugSourcePair)
+	ue.debugSourcesMu.Lock()
+	if pair, ok := ue.debugSources[chainId]; ok {
+		ue.debugSourcesMu.Unlock()
 		return pair.source, pair.instanceKey
 	}
+	ue.debugSourcesMu.Unlock()
 	if _, err := ue.RuleStore().Get(ue.username, chainId); err == nil {
 		source, instanceKey = runlog.DebugSourceChain, ""
 	}
-	ue.debugSources.Store(chainId, debugSourcePair{source: source, instanceKey: instanceKey})
+	ue.debugSourcesMu.Lock()
+	if ue.debugSources == nil || len(ue.debugSources) >= debugSourceCacheMax {
+		ue.debugSources = make(map[string]debugSourcePair, debugSourceCacheMax/2)
+	}
+	ue.debugSources[chainId] = debugSourcePair{source: source, instanceKey: instanceKey}
+	ue.debugSourcesMu.Unlock()
 	return source, instanceKey
 }
 
@@ -790,14 +796,28 @@ func (ue *UserEngine) initRuleConfig() {
 			if out := ctx.GetOut(); out.Metadata != nil {
 				source = out.Metadata.GetValue(constants.ParamTriggerSource)
 			}
-			// RunLogService 此时未必已注册，按需从容器懒取以避开模块 init 时序
-			if ue.container != nil {
-				if runLogSvc, err := app.GetAs[services.RunLogService](ue.container, services.KeyRunLogService); err == nil {
-					_ = runLogSvc.SaveRunLog(username, ctx, snapshot, level, source)
-				}
+			if runLogSvc := ue.runLogService(); runLogSvc != nil {
+				_ = runLogSvc.SaveRunLog(username, ctx, snapshot, level, source)
 			}
 		}
 	}
+}
+
+// runLogService 懒取并缓存 RunLogService：模块 Init 顺序可能晚于引擎创建，
+// 首次命中后复用，避免每条链完成都查容器。
+func (ue *UserEngine) runLogService() services.RunLogService {
+	if p := ue.runLogSvc.Load(); p != nil {
+		return *p
+	}
+	if ue.container == nil {
+		return nil
+	}
+	svc, err := app.GetAs[services.RunLogService](ue.container, services.KeyRunLogService)
+	if err != nil {
+		return nil
+	}
+	ue.runLogSvc.Store(&svc)
+	return svc
 }
 
 func (ue *UserEngine) loadJs() {

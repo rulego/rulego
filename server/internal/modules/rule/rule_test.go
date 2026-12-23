@@ -112,6 +112,37 @@ func TestRuleModule_List_Empty(t *testing.T) {
 	}
 }
 
+func TestRuleModule_ChainStats(t *testing.T) {
+	m, _ := setupRuleModule(t)
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ue, err := m.getUserEngine("admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := func(id, dsl string) {
+		t.Helper()
+		if err := ue.RuleStore().Save("admin", id, []byte(dsl)); err != nil {
+			t.Fatalf("Save(%s): %v", id, err)
+		}
+	}
+	save("c1", `{"ruleChain":{"id":"c1","name":"C1","root":true,"additionalInfo":{"category":"ops"}},"metadata":{"nodes":[]}}`)
+	save("c2", `{"ruleChain":{"id":"c2","name":"C2","disabled":true,"additionalInfo":{"category":"ops"}},"metadata":{"nodes":[]}}`)
+	save("sys", `{"ruleChain":{"id":"sys","name":"S","additionalInfo":{"systemAgent":true,"category":"sys"}},"metadata":{"nodes":[]}}`)
+
+	stats, err := m.ChainStats("admin")
+	if err != nil {
+		t.Fatalf("ChainStats: %v", err)
+	}
+	if stats.Total != 2 || stats.Deployed != 1 || stats.Disabled != 1 || stats.Root != 1 || stats.Sub != 1 {
+		t.Errorf("stats = %+v", stats)
+	}
+	if stats.Categories["ops"] != 2 || len(stats.Categories) != 1 {
+		t.Errorf("categories = %v, want ops=2", stats.Categories)
+	}
+}
+
 func TestRuleModule_Get_NotFound(t *testing.T) {
 	m, _ := setupRuleModule(t)
 	if err := m.Start(context.Background()); err != nil {
@@ -913,6 +944,7 @@ func TestRuleModule_CategoryFilter(t *testing.T) {
 
 // 编译时接口检查
 var _ services.ChainCatalog = (*Module)(nil)
+var _ services.ChainStatsProvider = (*Module)(nil)
 var _ services.ChainExecutor = (*Module)(nil)
 var _ services.RuleAdminService = (*Module)(nil)
 

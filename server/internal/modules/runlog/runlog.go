@@ -2,6 +2,7 @@ package runlog
 
 import (
 	"context"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -129,10 +130,25 @@ func truncateSummary(s string) string {
 }
 
 type runLogServiceImpl struct {
-	cfg     *config.Config
-	logger  types.Logger
-	store   store.RunLogStore
-	isChain func(username, chainID string) bool
+	cfg        *config.Config
+	logger     types.Logger
+	store      store.RunLogStore
+	isChain    func(username, chainID string) bool
+	chainCache sync.Map
+}
+
+// chainExists 带缓存判断 id 是否为真实链，避免实例运行完成时每次查存储
+func (s *runLogServiceImpl) chainExists(username, chainID string) bool {
+	if s.isChain == nil {
+		return false
+	}
+	key := username + "\x00" + chainID
+	if v, ok := s.chainCache.Load(key); ok {
+		return v.(bool)
+	}
+	exists := s.isChain(username, chainID)
+	s.chainCache.Store(key, exists)
+	return exists
 }
 
 func (s *runLogServiceImpl) SaveRunLog(username string, ctx types.RuleContext, snapshot types.RuleChainRunSnapshot, level runlogutil.Level, triggerSource string) error {
@@ -165,7 +181,7 @@ func (s *runLogServiceImpl) SaveRunLog(username string, ctx types.RuleContext, s
 	chainId := snapshot.RuleChain.RuleChain.ID
 	instanceKey := ""
 	if owner, key, ok := model.SplitInstanceId(chainId); ok {
-		if s.isChain == nil || !s.isChain(username, chainId) {
+		if !s.chainExists(username, chainId) {
 			chainId = owner
 			instanceKey = key
 		}

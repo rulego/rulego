@@ -12,6 +12,23 @@ type ChainCatalog interface {
 	GetAsRuleChain(username, chainId string) (types.RuleChain, error)
 }
 
+// ChainStats 规则链摘要统计。口径同 ChainCatalog.List：不含 SystemAgent，
+// Categories 只统计非空分类（去首尾空白）。
+type ChainStats struct {
+	Total      int
+	Deployed   int
+	Disabled   int
+	Root       int
+	Sub        int
+	Categories map[string]int
+}
+
+// ChainStatsProvider 是 ChainCatalog 的可选扩展：直接从存储统计摘要，
+// 避免为统计接口拉取全量链摘要。
+type ChainStatsProvider interface {
+	ChainStats(username string) (ChainStats, error)
+}
+
 // ChainExecutor 规则链执行器接口
 type ChainExecutor interface {
 	Execute(username, chainId string, msg types.RuleMsg, opts ...types.RuleContextOption) error

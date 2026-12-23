@@ -18,6 +18,7 @@ import (
 	"github.com/rulego/rulego/server/internal/constants"
 	"github.com/rulego/rulego/server/internal/utils/file"
 	"github.com/rulego/rulego/server/model"
+	"github.com/rulego/rulego/server/store"
 	"github.com/rulego/rulego/utils/fs"
 	"github.com/rulego/rulego/utils/str"
 )
@@ -203,10 +204,7 @@ func (d *RuleStore) GetAsRuleChain(username, chainId string) (types.RuleChain, e
 // 从索引构造摘要项，不读 DSL 文件（完整 DSL 在打开链时按 id 单独拉取）；
 // 每次调用先做磁盘对账，同步绕过 API 的文件变更。
 func (d *RuleStore) List(username string, keywords string, root *bool, disabled *bool, category string, size, page int) ([]types.RuleChain, int, error) {
-	if now := time.Now(); now.Sub(d.lastReconcileTime()) > 10*time.Second {
-		d.setLastReconcileTime(now)
-		_ = d.reconcileIndex()
-	}
+	d.reconcileIfStale()
 	var metas []RuleMeta
 	for _, meta := range d.getAllIndex() {
 		if meta.SystemAgent {
@@ -672,6 +670,39 @@ func (d *RuleStore) saveIndex(indexPath string) error {
 		return err
 	}
 	return file.WriteFileAtomic(indexPath, buf.Bytes(), 0o644)
+}
+
+func (d *RuleStore) reconcileIfStale() {
+	if now := time.Now(); now.Sub(d.lastReconcileTime()) > 10*time.Second {
+		d.setLastReconcileTime(now)
+		_ = d.reconcileIndex()
+	}
+}
+
+// Stats 直接按索引统计规则链摘要，不构造列表项。口径与 List 默认筛选一致。
+func (d *RuleStore) Stats(username string) (store.RuleStats, error) {
+	d.reconcileIfStale()
+	stats := store.RuleStats{Categories: make(map[string]int)}
+	d.RLock()
+	defer d.RUnlock()
+	for _, meta := range d.index.Rules {
+		if meta.SystemAgent {
+			continue
+		}
+		stats.Total++
+		if meta.Disabled {
+			stats.Disabled++
+		}
+		if meta.Root {
+			stats.Root++
+		} else {
+			stats.Sub++
+		}
+		if category := strings.TrimSpace(meta.Category); category != "" {
+			stats.Categories[category]++
+		}
+	}
+	return stats, nil
 }
 
 func (d *RuleStore) getAllIndex() []RuleMeta {

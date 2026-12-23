@@ -122,6 +122,15 @@ func sortedKeys(set map[string]struct{}) []string {
 	return out
 }
 
+func sortedCountKeys(counts map[string]int) []string {
+	out := make([]string, 0, len(counts))
+	for k := range counts {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (s *Server) registerOverviewRoutes(ep endpointApi.HttpEndpoint) {
 	base := s.apiBasePath()
 
@@ -133,12 +142,30 @@ func (s *Server) registerOverviewRoutes(ep endpointApi.HttpEndpoint) {
 		if !ok {
 			return false
 		}
-		list, total, err := catalog.List(username, "", nil, nil, "", overviewChainPageSize, 1)
-		if err != nil {
-			writeInternalError(exchange, err)
-			return false
+		var chains chainStats
+		var categories []string
+		if provider, ok := catalog.(services.ChainStatsProvider); ok {
+			stats, err := provider.ChainStats(username)
+			if err != nil {
+				writeInternalError(exchange, err)
+				return false
+			}
+			chains = chainStats{
+				Total:    stats.Total,
+				Deployed: stats.Deployed,
+				Disabled: stats.Disabled,
+				Root:     stats.Root,
+				Sub:      stats.Sub,
+			}
+			categories = sortedCountKeys(stats.Categories)
+		} else {
+			list, total, err := catalog.List(username, "", nil, nil, "", overviewChainPageSize, 1)
+			if err != nil {
+				writeInternalError(exchange, err)
+				return false
+			}
+			chains, categories = aggregateChains(list, total)
 		}
-		chains, categories := aggregateChains(list, total)
 
 		// 运行统计只取最近一页采样，避免全量扫 run log。
 		var runs runStats

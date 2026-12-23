@@ -34,6 +34,22 @@ type RuleStore interface {
 	Delete(username, chainId string) error
 }
 
+// RuleStats 规则链摘要统计。口径与 RuleStore.List 一致：不含 SystemAgent，
+// Categories 仅统计非空分类（去首尾空白）。
+type RuleStats struct {
+	Total      int
+	Disabled   int
+	Root       int
+	Sub        int
+	Categories map[string]int
+}
+
+// RuleStatsProvider 是 RuleStore 的可选扩展：直接从索引统计摘要，
+// 避免拉取全量链摘要构造列表。
+type RuleStatsProvider interface {
+	Stats(username string) (RuleStats, error)
+}
+
 // UserStore 用户存储接口
 type UserStore interface {
 	// CreateUser 创建或更新用户（按 username 覆盖）

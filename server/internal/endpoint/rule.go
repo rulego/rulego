@@ -44,30 +44,38 @@ func (s *Server) registerRuleRoutes(ep endpointApi.HttpEndpoint) {
 	// GET /category/rule - 规则链分类枚举（供前端表单下拉 / 导航树分组）。
 	// 走 /category 前缀：与 /rules/:id 不同层，天然不撞 httprouter 的静态段+通配冲突，
 	// 无需像 /rule-categories 那样避让命名；未来可扩展 /category/component 等。
-	//
-	// 当前实现一次性拉全量再去重（size=categoriesPageSize），是当前规模下的权衡；
-	// 链数上千应改为 store 层做 distinct 查询，避免每次请求全量反序列化。
+	// 优先走 ChainStatsProvider（存储索引统计）；未实现时回退到列表扫描。
 	ep.GET(endpoint.NewRouter().From(base + "/category/rule").Process(s.authWithPermission(constants.ResourceRule, "read")).Process(func(_ endpointApi.Router, exchange *endpointApi.Exchange) bool {
 		username := metadataUsername(exchange)
 		catalog, ok := getService[services.ChainCatalog](s, exchange, services.KeyRuleCatalog)
 		if !ok {
 			return false
 		}
-		list, _, err := catalog.List(username, "", nil, nil, "", categoriesPageSize, 1)
-		if err != nil {
-			writeInternalError(exchange, err)
-			return false
-		}
-		catSet := make(map[string]struct{})
-		counts := make(map[string]int)
-		for _, c := range list {
-			if cat := chainCategory(c); cat != "" {
-				catSet[cat] = struct{}{}
-				counts[cat]++
+		var counts map[string]int
+		if provider, ok := catalog.(services.ChainStatsProvider); ok {
+			stats, err := provider.ChainStats(username)
+			if err != nil {
+				writeInternalError(exchange, err)
+				return false
+			}
+			counts = stats.Categories
+			if counts == nil {
+				counts = make(map[string]int)
+			}
+		} else {
+			list, _, err := catalog.List(username, "", nil, nil, "", categoriesPageSize, 1)
+			if err != nil {
+				writeInternalError(exchange, err)
+				return false
+			}
+			counts = make(map[string]int)
+			for _, c := range list {
+				if cat := chainCategory(c); cat != "" {
+					counts[cat]++
+				}
 			}
 		}
-		items := sortedKeys(catSet)
-		// counts 供前端筛选项展示每类链数；仅统计已拉取的链，超过 categoriesPageSize 的部分不计入
+		items := sortedCountKeys(counts)
 		writeJSON(exchange, map[string]interface{}{"items": items, "total": len(items), "counts": counts})
 		return true
 	}).End())

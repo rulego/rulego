@@ -223,13 +223,15 @@ func TestSaveRunLog_InstanceAttribution(t *testing.T) {
 	}
 }
 
-// 历史含 @ 的链 id：isChain 能识别时不拆成实例
+// 历史含 @ 的链 id：isChain 能识别时不拆成实例，且判定结果缓存避免重复查存储
 func TestSaveRunLog_LegacyChainIdWithAt(t *testing.T) {
 	fake := &capturingRunLogStore{}
+	checks := 0
 	svc := &runLogServiceImpl{
 		cfg:   &config.Config{},
 		store: fake,
 		isChain: func(_, id string) bool {
+			checks++
 			return id == "legacy@chain"
 		},
 	}
@@ -243,11 +245,16 @@ func TestSaveRunLog_LegacyChainIdWithAt(t *testing.T) {
 		}
 	}
 	save("legacy@chain")
+	save("legacy@chain")
 	save("base@instance")
-	if len(fake.events) != 2 {
-		t.Fatalf("saved %d events, want 2", len(fake.events))
+	save("base@instance")
+	if len(fake.events) != 4 {
+		t.Fatalf("saved %d events, want 4", len(fake.events))
 	}
-	legacy, inst := fake.events[0], fake.events[1]
+	if checks != 2 {
+		t.Errorf("isChain called %d times, want 2 (cached per id)", checks)
+	}
+	legacy, inst := fake.events[0], fake.events[2]
 	if legacy.ChainId != "legacy@chain" || legacy.InstanceKey != "" {
 		t.Errorf("legacy chain event chainId=%q instanceKey=%q, want unsplit", legacy.ChainId, legacy.InstanceKey)
 	}

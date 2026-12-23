@@ -23,6 +23,7 @@ import (
 	"github.com/rulego/rulego/server/store"
 	"github.com/rulego/rulego/utils/json"
 	"github.com/rulego/rulego/utils/maps"
+	"github.com/rulego/rulego/utils/str"
 )
 
 const (
@@ -150,19 +151,71 @@ func (m *Module) List(username, keywords string, root *bool, disabled *bool, cat
 	return list, total, nil
 }
 
-// fillInstanceRunning 链摘要里的实例摘要来自索引，只有启停标记，这里补上实时运行状态
+// ChainStats 实现可选接口 services.ChainStatsProvider：优先走存储索引统计，
+// 自定义存储无统计扩展时回退到列表扫描（上限与端点全量上限一致）。
+func (m *Module) ChainStats(username string) (services.ChainStats, error) {
+	ue, err := m.getUserEngine(username)
+	if err != nil {
+		return services.ChainStats{}, err
+	}
+	if provider, ok := ue.RuleStore().(store.RuleStatsProvider); ok {
+		st, err := provider.Stats(username)
+		if err != nil {
+			return services.ChainStats{}, err
+		}
+		return services.ChainStats{
+			Total:      st.Total,
+			Deployed:   st.Total - st.Disabled,
+			Disabled:   st.Disabled,
+			Root:       st.Root,
+			Sub:        st.Sub,
+			Categories: st.Categories,
+		}, nil
+	}
+	list, total, err := ue.RuleStore().List(username, "", nil, nil, "", 10000, 1)
+	if err != nil {
+		return services.ChainStats{}, err
+	}
+	out := services.ChainStats{Total: total, Categories: make(map[string]int)}
+	for _, c := range list {
+		if c.RuleChain.Disabled {
+			out.Disabled++
+		} else {
+			out.Deployed++
+		}
+		if c.RuleChain.Root {
+			out.Root++
+		} else {
+			out.Sub++
+		}
+		if cat, ok := c.RuleChain.GetAdditionalInfo(constants.KeyCategory); ok {
+			if category := strings.TrimSpace(str.ToString(cat)); category != "" {
+				out.Categories[category]++
+			}
+		}
+	}
+	return out, nil
+}
+
+// fillInstanceRunning 链摘要里的实例摘要来自索引，只有启停标记，这里补上实时运行状态。
+// 直接复制切片再改，避免 JSON 往返以及写到索引共享的底层数组。
 func (m *Module) fillInstanceRunning(ue services.UserEngine, summary *types.RuleChain) {
 	raw, ok := summary.RuleChain.AdditionalInfo[constants.KeyInstances]
 	if !ok {
 		return
 	}
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return
-	}
 	var metas []model.InstanceMeta
-	if json.Unmarshal(b, &metas) != nil {
-		return
+	switch v := raw.(type) {
+	case []model.InstanceMeta:
+		metas = append([]model.InstanceMeta(nil), v...)
+	default:
+		b, err := json.Marshal(raw)
+		if err != nil {
+			return
+		}
+		if json.Unmarshal(b, &metas) != nil {
+			return
+		}
 	}
 	for i := range metas {
 		_, metas[i].Running = ue.GetEngine(model.InstanceId(summary.RuleChain.ID, metas[i].Key))
