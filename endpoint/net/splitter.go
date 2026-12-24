@@ -276,6 +276,9 @@ func CreatePacketSplitter(config Config) (PacketSplitter, error) {
 		if strings.HasPrefix(config.Delimiter, HexPrefix) || strings.HasPrefix(config.Delimiter, HexPrefixUp) {
 			// 十六进制格式: 0x0A0D
 			hexStr := config.Delimiter[2:]
+			if hexStr == "" {
+				return nil, errors.New("hex delimiter must contain at least one byte")
+			}
 			if len(hexStr)%2 != 0 {
 				return nil, errors.New("invalid hex delimiter format")
 			}

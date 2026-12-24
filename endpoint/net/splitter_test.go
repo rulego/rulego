@@ -134,3 +134,16 @@ func TestDelimiterFallback(t *testing.T) {
 		assert.Equal(t, tt.want, delimiterFallback([]byte(tt.delimiter)))
 	}
 }
+
+// A hex delimiter without any digits ("0x") must be rejected when the splitter
+// is created, otherwise ReadPacket indexes into an empty delimiter and panics.
+func TestCreatePacketSplitterEmptyHexDelimiter(t *testing.T) {
+	for _, delimiter := range []string{"0x", "0X"} {
+		splitter, err := CreatePacketSplitter(Config{
+			PacketMode: PacketModeDelimiter.String(),
+			Delimiter:  delimiter,
+		})
+		assert.NotNil(t, err)
+		assert.Nil(t, splitter)
+	}
+}
