@@ -433,7 +433,7 @@ func (m *Module) syncChainToGroups(username, chainId string, def types.RuleChain
 			continue
 		}
 		allowed, excluded := parseToolFilter(group.Tools)
-		if isToolAllowed(chainId, allowed, excluded) {
+		if isToolAllowedFor(toolCategoryChains, chainId, allowed, excluded) {
 			m.addToolsFromChain(groupState.mcpServer, chainId, def)
 		}
 	}

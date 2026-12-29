@@ -15,7 +15,7 @@ import (
 type MCPGroup struct {
 	Name        string
 	Description string
-	Tools       []string // 包含的工具列表，支持 * 和 -prefix* 语法
+	Tools       []string // 包含的工具列表，支持 *、类别关键字和 -排除模式
 }
 
 // userMcpState 在 module.go 中定义，group 复用同一类型
@@ -120,72 +120,86 @@ func (m *Module) loadGroupTools(state *userMcpState, username, groupName string)
 	}
 
 	// 解析工具过滤规则
-	allowedTools, excludedPrefixes := parseToolFilter(group.Tools)
+	allowedTools, excludedPatterns := parseToolFilter(group.Tools)
 
-	// 加载规则链管理 API
-	if containsToolType(allowedTools, "rules") || hasRuleApiTools(allowedTools) || len(allowedTools) == 0 {
-		m.addGroupRuleApiTools(state.mcpServer, username, allowedTools, excludedPrefixes)
+	// 加载规则链管理 API 工具
+	if containsToolType(allowedTools, toolCategoryRules) || hasRuleApiTools(allowedTools) {
+		m.addGroupRuleApiTools(state.mcpServer, username, allowedTools, excludedPatterns)
 	}
 
-	// 加载组件工具
-	if containsToolType(allowedTools, "components") || len(allowedTools) == 0 {
-		m.addGroupComponentTools(state.mcpServer, username, allowedTools, excludedPrefixes)
+	// 加载组件工具：显式工具名可能是组件名也可能是规则链 ID，两类都要尝试
+	if containsToolType(allowedTools, toolCategoryComponents) || hasNamedTool(allowedTools) {
+		m.addGroupComponentTools(state.mcpServer, username, allowedTools, excludedPatterns)
 	}
 
 	// 加载规则链工具
-	if containsToolType(allowedTools, "chains") || len(allowedTools) == 0 {
-		m.addGroupChainTools(state.mcpServer, username, allowedTools, excludedPrefixes)
+	if containsToolType(allowedTools, toolCategoryChains) || hasNamedTool(allowedTools) {
+		m.addGroupChainTools(state.mcpServer, username, allowedTools, excludedPatterns)
 	}
 }
 
 // addGroupRuleApiTools 添加分组的规则链管理 API 工具
-func (m *Module) addGroupRuleApiTools(mcpServer *mcpserver.MCPServer, username string, allowedTools map[string]bool, excludedPrefixes []string) {
-	ruleApiTools := []struct {
-		name    string
-		addFunc func(*mcpserver.MCPServer, string)
-	}{
-		{"list_rule_chains", func(s *mcpserver.MCPServer, u string) { m.addListRuleChainsTool(s, u) }},
-		{"get_rule_chain", func(s *mcpserver.MCPServer, u string) { m.addGetRuleChainTool(s, u) }},
-		{"preview_rule_chain", func(s *mcpserver.MCPServer, u string) { m.addPreviewRuleChainTool(s, u) }},
-		{"save_rule_chain", func(s *mcpserver.MCPServer, u string) { m.addSaveRuleChainTool(s, u) }},
-		{"delete_rule_chain", func(s *mcpserver.MCPServer, u string) { m.addDeleteRuleChainTool(s, u) }},
-		{"operate_rule_chain", func(s *mcpserver.MCPServer, u string) { m.addOperateRuleChainTool(s, u) }},
-		{"execute_rule_chain", func(s *mcpserver.MCPServer, u string) { m.addExecuteRuleChainTool(s, u) }},
-		{"list_components", func(s *mcpserver.MCPServer, u string) { m.addListComponentsTool(s, u) }},
-		{"get_component_doc", func(s *mcpserver.MCPServer, u string) { m.addGetComponentDocTool(s, u) }},
-	}
-
+func (m *Module) addGroupRuleApiTools(mcpServer *mcpserver.MCPServer, username string, allowedTools map[string]bool, excludedPatterns []string) {
 	for _, tool := range ruleApiTools {
-		if isToolAllowed(tool.name, allowedTools, excludedPrefixes) {
-			tool.addFunc(mcpServer, username)
+		if isToolAllowedFor(toolCategoryRules, tool.name, allowedTools, excludedPatterns) {
+			tool.addFunc(m, mcpServer, username)
 		}
 	}
 }
 
+var ruleApiTools = []struct {
+	name    string
+	addFunc func(*Module, *mcpserver.MCPServer, string)
+}{
+	{"list_rule_chains", (*Module).addListRuleChainsTool},
+	{"get_rule_chain", (*Module).addGetRuleChainTool},
+	{"preview_rule_chain", (*Module).addPreviewRuleChainTool},
+	{"save_rule_chain", (*Module).addSaveRuleChainTool},
+	{"delete_rule_chain", (*Module).addDeleteRuleChainTool},
+	{"operate_rule_chain", (*Module).addOperateRuleChainTool},
+	{"execute_rule_chain", (*Module).addExecuteRuleChainTool},
+	{"list_components", (*Module).addListComponentsTool},
+	{"get_component_doc", (*Module).addGetComponentDocTool},
+}
+
 // addGroupComponentTools 添加分组的组件工具
-func (m *Module) addGroupComponentTools(mcpServer *mcpserver.MCPServer, username string, allowedTools map[string]bool, excludedPrefixes []string) {
+func (m *Module) addGroupComponentTools(mcpServer *mcpserver.MCPServer, username string, allowedTools map[string]bool, excludedPatterns []string) {
+	if m.engineMgr == nil {
+		return
+	}
 	ue, err := m.engineMgr.GetOrCreate(username)
-	if err != nil {
+	if err != nil || ue == nil {
 		return
 	}
 	components := ue.RuleConfig().ComponentsRegistry.GetComponentForms()
 	for name, component := range components {
-		if isToolAllowed(name, allowedTools, excludedPrefixes) {
+		if isToolAllowedFor(toolCategoryComponents, name, allowedTools, excludedPatterns) {
 			m.addToolsFromComponent(mcpServer, name, component)
 		}
 	}
 }
 
 // addGroupChainTools 添加分组的规则链工具
-func (m *Module) addGroupChainTools(mcpServer *mcpserver.MCPServer, username string, allowedTools map[string]bool, excludedPrefixes []string) {
-	ue, err := m.engineMgr.GetOrCreate(username)
-	if err != nil {
+func (m *Module) addGroupChainTools(mcpServer *mcpserver.MCPServer, username string, allowedTools map[string]bool, excludedPatterns []string) {
+	if m.engineMgr == nil {
 		return
 	}
-	ue.Pool().Pool().Range(func(key, value any) bool {
+	ue, err := m.engineMgr.GetOrCreate(username)
+	if err != nil || ue == nil {
+		return
+	}
+	ruleGo := ue.Pool()
+	if ruleGo == nil {
+		return
+	}
+	pool := ruleGo.Pool()
+	if pool == nil {
+		return
+	}
+	pool.Range(func(key, value any) bool {
 		if item, ok := value.(*engine.RuleEngine); ok {
 			id := str.ToString(key)
-			if isToolAllowed(id, allowedTools, excludedPrefixes) {
+			if isToolAllowedFor(toolCategoryChains, id, allowedTools, excludedPatterns) {
 				def := item.Definition()
 				m.addToolsFromChain(mcpServer, id, def)
 			}
@@ -194,16 +208,15 @@ func (m *Module) addGroupChainTools(mcpServer *mcpserver.MCPServer, username str
 	})
 }
 
-// parseToolFilter 解析工具过滤规则
-// 返回：allowedTools（精确匹配的工具名），excludedPrefixes（排除的前缀）
-// 如果 tools 为空或只包含 "*"，返回 nil, nil 表示全部允许
+// parseToolFilter 解析工具过滤规则。
+// allowedTools 为 nil 表示未限定允许名单（空配置、仅排除或包含 "*"），excludedPatterns 始终生效。
 func parseToolFilter(tools []string) (map[string]bool, []string) {
 	if len(tools) == 0 {
 		return nil, nil
 	}
 
 	allowedTools := make(map[string]bool)
-	var excludedPrefixes []string
+	var excludedPatterns []string
 	hasWildcard := false
 
 	for _, tool := range tools {
@@ -218,39 +231,30 @@ func parseToolFilter(tools []string) (map[string]bool, []string) {
 		}
 
 		if strings.HasPrefix(tool, "-") {
-			// 排除规则
-			pattern := tool[1:]
-			if strings.HasSuffix(pattern, "*") {
-				// 排除前缀
-				excludedPrefixes = append(excludedPrefixes, pattern[:len(pattern)-1])
-			} else {
-				// 精确排除（转为前缀处理）
-				excludedPrefixes = append(excludedPrefixes, pattern)
+			if pattern := strings.TrimSpace(tool[1:]); pattern != "" {
+				excludedPatterns = append(excludedPatterns, pattern)
 			}
 		} else {
-			// 包含规则
 			allowedTools[tool] = true
 		}
 	}
 
-	// 如果有通配符且没有指定具体工具，返回 nil 表示全部允许（但保留排除规则）
-	if hasWildcard && len(allowedTools) == 0 {
-		return nil, excludedPrefixes
+	if hasWildcard || len(allowedTools) == 0 {
+		return nil, excludedPatterns
 	}
 
-	// 如果没有指定任何规则，返回 nil 表示全部允许
-	if len(allowedTools) == 0 && len(excludedPrefixes) == 0 {
-		return nil, nil
-	}
-
-	return allowedTools, excludedPrefixes
+	return allowedTools, excludedPatterns
 }
 
-// isToolAllowed 检查工具是否允许
+// isToolAllowed 仅按精确工具名判断是否允许。
 func isToolAllowed(toolName string, allowedTools map[string]bool, excludedPrefixes []string) bool {
 	// 检查是否被排除
-	for _, prefix := range excludedPrefixes {
-		if strings.HasPrefix(toolName, prefix) {
+	for _, pattern := range excludedPrefixes {
+		if strings.Contains(pattern, "*") {
+			if matchToolPattern(pattern, toolName) {
+				return false
+			}
+		} else if strings.HasPrefix(toolName, pattern) {
 			return false
 		}
 	}
@@ -264,6 +268,56 @@ func isToolAllowed(toolName string, allowedTools map[string]bool, excludedPrefix
 	return allowedTools[toolName]
 }
 
+// isToolAllowedFor 判断指定类别下的工具是否允许：类别关键字授予该类别全部工具，显式名字只匹配自身。
+func isToolAllowedFor(category, toolName string, allowedTools map[string]bool, excludedPatterns []string) bool {
+	for _, pattern := range excludedPatterns {
+		if matchToolPattern(pattern, toolName) {
+			return false
+		}
+	}
+
+	if len(allowedTools) == 0 {
+		return true
+	}
+	if allowedTools["*"] {
+		return true
+	}
+	if category != "" && allowedTools[category] {
+		return true
+	}
+	return allowedTools[toolName]
+}
+
+// matchToolPattern 判断工具名是否匹配模式，* 匹配任意字符序列，不含 * 时精确匹配。
+func matchToolPattern(pattern, name string) bool {
+	if !strings.Contains(pattern, "*") {
+		return pattern == name
+	}
+	parts := strings.Split(pattern, "*")
+	if !strings.HasPrefix(name, parts[0]) {
+		return false
+	}
+	name = name[len(parts[0]):]
+	last := parts[len(parts)-1]
+	for _, part := range parts[1 : len(parts)-1] {
+		idx := strings.Index(name, part)
+		if idx < 0 {
+			return false
+		}
+		name = name[idx+len(part):]
+	}
+	if last == "" {
+		return true
+	}
+	return strings.HasSuffix(name, last)
+}
+
+const (
+	toolCategoryRules      = "rules"
+	toolCategoryComponents = "components"
+	toolCategoryChains     = "chains"
+)
+
 // containsToolType 检查工具类型是否在允许列表中
 func containsToolType(allowedTools map[string]bool, toolType string) bool {
 	if len(allowedTools) == 0 {
@@ -272,17 +326,33 @@ func containsToolType(allowedTools map[string]bool, toolType string) bool {
 	return allowedTools[toolType]
 }
 
+func isRuleApiToolName(name string) bool {
+	for _, tool := range ruleApiTools {
+		if tool.name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // hasRuleApiTools 检查是否有任何规则链管理 API 工具在允许列表中
 func hasRuleApiTools(allowedTools map[string]bool) bool {
-	ruleApiNames := []string{
-		"list_rule_chains", "get_rule_chain", "preview_rule_chain",
-		"save_rule_chain", "delete_rule_chain",
-		"operate_rule_chain",
-		"execute_rule_chain",
-		"list_components", "get_component_doc",
+	for _, tool := range ruleApiTools {
+		if allowedTools[tool.name] {
+			return true
+		}
 	}
-	for _, name := range ruleApiNames {
-		if allowedTools[name] {
+	return false
+}
+
+// hasNamedTool 报告分组是否显式列出了组件名或规则链 ID（管理 API 工具名不算）。
+func hasNamedTool(allowedTools map[string]bool) bool {
+	for name := range allowedTools {
+		switch name {
+		case toolCategoryRules, toolCategoryComponents, toolCategoryChains, "*":
+			continue
+		}
+		if !isRuleApiToolName(name) {
 			return true
 		}
 	}
