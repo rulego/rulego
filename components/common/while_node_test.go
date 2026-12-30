@@ -282,3 +282,48 @@ func TestWhileNode(t *testing.T) {
 		})
 	})
 }
+
+func TestCastToBoolNumericZero(t *testing.T) {
+	assert.False(t, castToBool(int(0)))
+	assert.False(t, castToBool(int8(0)))
+	assert.False(t, castToBool(int16(0)))
+	assert.False(t, castToBool(int32(0)))
+	assert.False(t, castToBool(int64(0)))
+	assert.False(t, castToBool(float32(0)))
+	assert.False(t, castToBool(float64(0)))
+	assert.True(t, castToBool(int64(1)))
+	assert.True(t, castToBool(float64(1.5)))
+}
+
+func TestWhileNodeZeroJsonNumberCondition(t *testing.T) {
+	iterations := 0
+	action.Functions.Register("whileZeroJsonNumberTest", func(ctx types.RuleContext, msg types.RuleMsg) {
+		iterations++
+		msg.Metadata.PutValue(MdKeyBreak, MdValueBreak)
+		ctx.TellSuccess(msg)
+	})
+	doNode, err := test.CreateAndInitNode("functions", types.Configuration{
+		"functionName": "whileZeroJsonNumberTest",
+	}, action.Registry)
+	assert.Nil(t, err)
+
+	node, err := test.CreateAndInitNode("while", types.Configuration{
+		"condition": "msg.count",
+		"do":        "body",
+		"mode":      ReplaceValues,
+	}, Registry)
+	assert.Nil(t, err)
+
+	msgList := []test.Msg{{
+		MetaData:   types.NewMetadata(),
+		MsgType:    "TEST",
+		Data:       `{"count":0}`,
+		DataType:   types.JSON,
+		AfterSleep: time.Millisecond * 20,
+	}}
+	test.NodeOnMsgWithChildren(t, node, msgList, map[string]types.Node{"body": doNode}, func(msg types.RuleMsg, relationType string, err error) {
+		assert.Nil(t, err)
+		assert.Equal(t, types.Success, relationType)
+	})
+	assert.Equal(t, 0, iterations)
+}
