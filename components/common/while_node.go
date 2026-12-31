@@ -281,9 +281,19 @@ func castToBool(val interface{}) bool {
 		return v
 	case string:
 		return strings.ToLower(v) == "true"
-	case int, int8, int16, int32, int64:
+	case int:
 		return v != 0
-	case float32, float64:
+	case int8:
+		return v != 0
+	case int16:
+		return v != 0
+	case int32:
+		return v != 0
+	case int64:
+		return v != 0
+	case float32:
+		return v != 0
+	case float64:
 		return v != 0
 	default:
 		return false
