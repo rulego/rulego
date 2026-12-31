@@ -3,6 +3,24 @@ package types
 import "errors"
 
 var ErrCacheMiss = errors.New("cache: key is missing")
+var ErrAtomicCacheNotSupported = errors.New("cache: atomic mutation is not supported")
+
+// AtomicCache is an optional capability; it does not expand the Cache method
+// set required from custom implementations. All conditions and related updates
+// or deletes are evaluated atomically with ordinary cache operations.
+type AtomicCache interface {
+	// CompareAndMutate requires every expectedValues key to be present, live and
+	// exactly equal (Go scalar type and value, or stored nil). expectedMissing
+	// keys must be absent or expired; stored nil is present. Expectations must
+	// be immutable scalars, not maps, slices, pointers or objects.
+	//
+	// On conflict it returns false, nil and makes no changes. Invalid input/TTL
+	// or an impossible capacity batch returns false, error without partial
+	// writes. All updates receive the same TTL. Updates and deletes must be
+	// disjoint, as must expectedValues and expectedMissing. Inputs must not be
+	// mutated by the caller until the method returns. No retries are implicit.
+	CompareAndMutate(expectedValues map[string]interface{}, expectedMissing []string, updates map[string]interface{}, deletes []string, ttl string) (bool, error)
+}
 
 // Cache defines the interface for cache storage
 // Provides key-value based storage and retrieval functionality with expiration support

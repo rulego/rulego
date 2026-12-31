@@ -262,14 +262,14 @@ func (x *RestApiCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	var err error
 	var body []byte
 	if x.Config.WithoutRequestBody {
-		req, err = http.NewRequest(x.Config.RequestMethod, endpointUrl, nil)
+		req, err = http.NewRequestWithContext(ctx.GetContext(), x.Config.RequestMethod, endpointUrl, nil)
 	} else {
 		if x.template.BodyTemplate != nil {
 			body = []byte(x.template.BodyTemplate.ExecuteAsString(evn))
 		} else {
 			body = []byte(msg.GetData())
 		}
-		req, err = http.NewRequest(x.Config.RequestMethod, endpointUrl, bytes.NewReader(body))
+		req, err = http.NewRequestWithContext(ctx.GetContext(), x.Config.RequestMethod, endpointUrl, bytes.NewReader(body))
 	}
 	if err != nil {
 		ctx.TellFailure(msg, err)
@@ -290,6 +290,9 @@ func (x *RestApiCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	if err != nil {
 		msg.Metadata.PutValue(ErrorBodyMetadataKey, err.Error())
 		ctx.TellFailure(msg, err)
+	} else if err := req.Context().Err(); err != nil {
+		msg.Metadata.PutValue(ErrorBodyMetadataKey, err.Error())
+		ctx.TellFailure(msg, err)
 	} else if x.template.IsStream {
 		msg.Metadata.PutValue(StatusMetadataKey, response.Status)
 		msg.Metadata.PutValue(StatusCodeMetadataKey, strconv.Itoa(response.StatusCode))
@@ -302,6 +305,9 @@ func (x *RestApiCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		}
 
 	} else if b, err := io.ReadAll(response.Body); err != nil {
+		msg.Metadata.PutValue(ErrorBodyMetadataKey, err.Error())
+		ctx.TellFailure(msg, err)
+	} else if err := req.Context().Err(); err != nil {
 		msg.Metadata.PutValue(ErrorBodyMetadataKey, err.Error())
 		ctx.TellFailure(msg, err)
 	} else {
@@ -460,6 +466,10 @@ func (h *httpUtils) ReadFromStream(ctx types.RuleContext, msg types.RuleMsg, res
 	// 从响应的Body中读取数据，使用bufio.Scanner按行读取
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
+		if err := ctx.GetContext().Err(); err != nil {
+			ctx.TellFailure(msg, err)
+			return
+		}
 		// 获取一行数据
 		line := scanner.Text()
 		// 如果是空行，表示一个事件结束，继续读取下一个事件
@@ -481,7 +491,9 @@ func (h *httpUtils) ReadFromStream(ctx types.RuleContext, msg types.RuleMsg, res
 		msg.SetData(eventData)
 		ctx.TellSuccess(msg)
 	}
-	if err := scanner.Err(); err != nil && err != io.EOF {
+	if err := ctx.GetContext().Err(); err != nil {
+		ctx.TellFailure(msg, err)
+	} else if err := scanner.Err(); err != nil && err != io.EOF {
 		ctx.TellFailure(msg, err)
 	}
 }

@@ -974,7 +974,21 @@ func (ctx *DefaultRuleContext) TellFlow(ruleChainId string, msg types.RuleMsg, o
 		}
 		e.OnMsg(ctx.withCrossChainSource(msg), opts...)
 	} else {
-		ctx.TellFailure(msg, fmt.Errorf("ruleChain id=%s not found: %w", ruleChainId, types.ErrRuleChainNotFound))
+		err := fmt.Errorf("ruleChain id=%s not found: %w", ruleChainId, types.ErrRuleChainNotFound)
+		// A failed dispatch is also a completed child invocation. Apply options to
+		// a separate context so the caller's callbacks/context remain unchanged.
+		failed := NewRuleContext(ctx.GetContext(), ctx.config, ctx.ruleChainCtx, ctx.From(), ctx.Self(), ctx.pool, nil, ctx.GetRuleChainPool())
+		for _, opt := range opts {
+			opt(failed)
+		}
+		if failed.onEnd != nil {
+			failed.onEnd(failed, msg, err, types.Failure)
+		} else {
+			ctx.TellFailure(msg, err)
+		}
+		if failed.onAllNodeCompleted != nil {
+			failed.onAllNodeCompleted()
+		}
 	}
 }
 

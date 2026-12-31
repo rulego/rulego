@@ -54,6 +54,12 @@ type ChainNodeConfiguration struct {
 	TargetId string `json:"targetId" label:"Target Chain ID" desc:"Sub-rule chain ID to execute. Format: {chainId} or {chainId}:{nodeId} to start from a specific node. Supports ${msg.x}/${metadata.x}/${global.x}/${vars.x} dynamic values" required:"true" component:"{\"type\":\"RuleChainSelector\",\"nodePicker\":true}"`
 	// Extend: true=inherit sub-chain relations without merging, false=merge all outputs.
 	Extend bool `json:"extend" label:"Extend" desc:"true=forward each sub-chain output directly, false=merge all outputs into single result"`
+	// SharedKey explicitly enables pending-only coalescing. The graph supplies an
+	// opaque equivalence key including its revision, profile and access scope.
+	SharedKey       string `json:"sharedKey" label:"Shared Work Key" desc:"Optional opaque equivalence key template. Shares pending work only; include rule revision and all input/access scopes. With extend=true the child must return exactly one output"`
+	SharedTimeoutMs int    `json:"sharedTimeoutMs" label:"Shared Timeout (ms)" desc:"Shared owner deadline, 1..60000 ms; default 60000. Never renewed by subscribers"`
+	// Only explicitly listed caller fields are restored after shared child output.
+	SharedCallerMetadata []string `json:"sharedCallerMetadata" label:"Shared Caller Metadata" desc:"Optional metadata keys preserved per subscriber. Restores each caller's input value; removes the key when absent in that input. Other child output metadata remains shared"`
 }
 
 // ChainNode 执行子规则链的流控制组件
@@ -95,7 +101,11 @@ type ChainNode struct {
 	Config ChainNodeConfiguration
 
 	// targetId 模板：执行时求值，静态值原样输出
-	targetIdTemplate el.Template
+	targetIdTemplate  el.Template
+	sharedKeyTemplate el.Template
+	sharedMu          sync.Mutex
+	sharedPending     map[sharedFlowKey]*sharedFlowWork
+	sharedDestroyed   bool
 }
 
 // Type 返回组件类型
@@ -115,6 +125,11 @@ func (x *ChainNode) New() types.Node {
 func (x *ChainNode) Init(ruleConfig types.Config, configuration types.Configuration) error {
 	if err := maps.Map2Struct(configuration, &x.Config); err != nil {
 		return err
+	}
+	if x.Config.SharedKey != "" {
+		if err := x.initShared(); err != nil {
+			return err
+		}
 	}
 	//空 targetId 允许初始化（画布先放置后配置），执行时按链不存在走 Failure
 	if x.Config.TargetId == "" {
@@ -174,6 +189,10 @@ func (x *ChainNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		return
 	}
 	opts := make([]types.RuleContextOption, 0, 3)
+	if x.Config.SharedKey != "" {
+		x.tellShared(ctx, msg, chainId, startNodeId)
+		return
+	}
 	opts = append(opts, types.WithContext(ctx.GetContext()))
 	if startNodeId != "" {
 		opts = append(opts, types.WithStartNode(startNodeId))
@@ -256,9 +275,10 @@ func (x *ChainNode) TellFlowAndMerge(ctx types.RuleContext, msg types.RuleMsg, c
 // Destroy 清理资源
 // Destroy cleans up resources.
 func (x *ChainNode) Destroy() {
+	x.destroyShared()
 }
 
 // Desc returns the component description
 func (x *ChainNode) Desc() string {
-	return "Execute a sub-rule chain by targetId. Format: {chainId} or {chainId}:{nodeId} to start from a specific node. targetId supports ${msg.x}/${metadata.x}/${global.x}/${vars.x} dynamic values. extend=true forwards each output directly, false merges all outputs. Routes to Success/Failure"
+	return "Execute a sub-rule chain by targetId. Format: {chainId} or {chainId}:{nodeId} to start from a specific node. targetId supports ${msg.x}/${metadata.x}/${global.x}/${vars.x} dynamic values. extend=true forwards each output directly, false merges all outputs. Optional sharedKey coalesces pending work only (16 works, 32 subscribers, 1 MiB output, sharedTimeoutMs up to 60000); shared extend=true requires one child output. Routes to Success/Failure"
 }
